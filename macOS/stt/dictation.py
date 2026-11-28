@@ -2,6 +2,7 @@
 
 import json
 import threading
+from collections.abc import Callable
 
 from utils import close_quietly, one_line
 
@@ -10,6 +11,7 @@ from .providers import (
     ByteSocket,
     SonioxSettings,
     TranscriptAssembler,
+    TranscriptUpdate,
     build_soniox_handshake,
     parse_soniox_message,
 )
@@ -27,6 +29,8 @@ class DictationSession:
         session_settings: SessionSettings,
         soniox_settings: SonioxSettings,
         assembler: TranscriptAssembler,
+        on_connected: Callable[[], None] | None = None,
+        on_transcript: Callable[[TranscriptUpdate], None] | None = None,
     ) -> None:
         self._api_key = api_key
         self._audio = audio
@@ -35,9 +39,26 @@ class DictationSession:
         self._session_settings = session_settings
         self._soniox_settings = soniox_settings
         self._assembler = assembler
+        self._on_connected = on_connected
+        self._on_transcript = on_transcript
         self._stop = threading.Event()
+        self._lifecycle_lock = threading.Lock()
+        self._sender: threading.Thread | None = None
         self._send_failed = threading.Event()
         self._send_error: BaseException | None = None
+
+    def stop(self) -> None:
+        """Stop the session idempotently, closing ports and joining the audio worker."""
+        # Stop before closing. The close unblocks an in-flight send, and that
+        # send then fails. `run` (or the caller) has chosen its exit path;
+        # `close_quietly` ensures cleanup errors cannot discard that return.
+        with self._lifecycle_lock:
+            self._stop.set()
+            sender = self._sender
+        close_quietly(self._audio)
+        close_quietly(self._socket)
+        if sender is not None and sender is not threading.current_thread():
+            sender.join(timeout=self._session_settings.sender_join_timeout_seconds)
 
     def run(self) -> int:
         """Connect, send the Soniox config, then open the microphone on this thread.
@@ -45,35 +66,24 @@ class DictationSession:
         Returns 0 when the user stops the session or Soniox finishes it, and 1
         when setup or the connection fails. The caller runs this on the main thread.
         """
-        if self._api_key.strip() == "":
-            self._view.error("SONIOX_API_KEY is missing.")
-            return 1
-
-        sender: threading.Thread | None = None
         try:
-            try:
-                self._socket.connect()
-                handshake = build_soniox_handshake(self._api_key, self._soniox_settings)
-                self._socket.send_text(json.dumps(handshake))
-            except Exception as exc:
-                self._view.error(f"Could not reach Soniox: {one_line(exc)}")
-                return 1
+            setup = self._connect_and_open()
+            if isinstance(setup, int):
+                return setup
 
-            try:
-                device_name = self._audio.open()
-            except MicrophoneOpenError as exc:
-                self._view.error(
-                    f"Could not open {exc.device_name}: {one_line(exc.portaudio_error)}"
+            self._view.listening(setup)
+            with self._lifecycle_lock:
+                if self._stop.is_set():
+                    return 0
+                sender = threading.Thread(
+                    target=self._send_audio,
+                    name="voicemint-audio",
+                    daemon=True,
                 )
-                return 1
-
-            self._view.listening(device_name)
-            sender = threading.Thread(
-                target=self._send_audio,
-                name="voicemint-audio",
-                daemon=True,
-            )
-            sender.start()
+                self._sender = sender
+                sender.start()
+            if not self._stop.is_set() and self._on_connected is not None:
+                self._on_connected()
             while not self._stop.is_set():
                 send_exit = self._send_failure_exit_code()
                 if send_exit is not None:
@@ -87,6 +97,9 @@ class DictationSession:
                     send_exit = self._send_failure_exit_code()
                     if send_exit is not None:
                         return send_exit
+                    if self._stop.is_set():
+                        self._view.end_partial_line()
+                        return 0
                     self._view.error(f"Soniox connection closed: {one_line(exc)}")
                     return 1
                 if not incoming:
@@ -94,6 +107,7 @@ class DictationSession:
                 outcome = self._on_message(incoming)
                 if outcome is not None:
                     return outcome
+            self._view.end_partial_line()
         except KeyboardInterrupt:
             send_exit = self._send_failure_exit_code()
             if send_exit is not None:
@@ -101,8 +115,39 @@ class DictationSession:
             self._view.end_partial_line()
             return 0
         finally:
-            self._shutdown(sender)
+            self.stop()
         return 0
+
+    def _connect_and_open(self) -> str | int:
+        if self._stop.is_set():
+            return 0
+        if self._api_key.strip() == "":
+            self._view.error("SONIOX_API_KEY is missing.")
+            return 1
+
+        try:
+            self._socket.connect()
+            if not self._stop.is_set():
+                handshake = build_soniox_handshake(self._api_key, self._soniox_settings)
+                self._socket.send_text(json.dumps(handshake))
+        except Exception as exc:
+            if self._stop.is_set():
+                return 0
+            self._view.error(f"Could not reach Soniox: {one_line(exc)}")
+            return 1
+        if self._stop.is_set():
+            return 0
+
+        try:
+            device_name = self._audio.open()
+        except MicrophoneOpenError as exc:
+            if self._stop.is_set():
+                return 0
+            self._view.error(
+                f"Could not open {exc.device_name}: {one_line(exc.portaudio_error)}"
+            )
+            return 1
+        return 0 if self._stop.is_set() else device_name
 
     def _on_message(self, raw: str) -> int | None:
         message = parse_soniox_message(raw)
@@ -119,6 +164,8 @@ class DictationSession:
                 self._view.final_utterance(update.text)
             else:
                 self._view.partial_line(update.text)
+            if self._on_transcript is not None:
+                self._on_transcript(update)
         if message.finished:
             self._view.end_partial_line()
             return 0
@@ -157,13 +204,3 @@ class DictationSession:
         detail = one_line(self._send_error) if self._send_error is not None else ""
         self._view.error(f"Could not send audio to Soniox: {detail}")
         return 1
-
-    def _shutdown(self, sender: threading.Thread | None) -> None:
-        # Stop before closing. The close unblocks an in-flight send, and that
-        # send then fails. `run` has already chosen its exit code; an exception
-        # from `close` would discard that return.
-        self._stop.set()
-        close_quietly(self._audio)
-        close_quietly(self._socket)
-        if sender is not None:
-            sender.join(timeout=self._session_settings.sender_join_timeout_seconds)

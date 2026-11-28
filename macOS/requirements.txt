@@ -1,4 +1,8 @@
+# macOS runtime dependencies for VoiceMint.
 sounddevice
 numpy
 websockets
 python-dotenv
+pyobjc-framework-Cocoa
+pyobjc-framework-Quartz
+pydantic

@@ -1,5 +1,7 @@
 """Soniox WebSocket transport adapter. The socket is a dumb byte transport."""
 
+import threading
+
 from websockets.sync.client import ClientConnection, connect
 
 from utils import close_quietly
@@ -12,17 +14,24 @@ class SonioxSocket:
 
     def __init__(self, settings: SonioxSettings) -> None:
         self._settings = settings
+        self._lock = threading.Lock()
         self._ws: ClientConnection | None = None
-        self._closed = False
+        self._close_requested = False
 
     def connect(self) -> None:
         """Open the WebSocket connection to Soniox."""
-        self._closed = False
-        self._ws = connect(
+        with self._lock:
+            self._close_requested = False
+        ws = connect(
             self._settings.websocket_url,
             ping_interval=self._settings.ping_interval_seconds,
             ping_timeout=self._settings.ping_timeout_seconds,
         )
+        with self._lock:
+            if self._close_requested:
+                close_quietly(ws)
+                raise ConnectionError("Soniox socket closed during connect.")
+            self._ws = ws
 
     def send_text(self, text: str) -> None:
         """Send a UTF-8 text frame over the active socket."""
@@ -44,17 +53,18 @@ class SonioxSocket:
 
     def close(self) -> None:
         """Close the underlying WebSocket idempotently."""
-        if self._closed:
-            return
-        self._closed = True
-        ws = self._ws
-        self._ws = None
+        with self._lock:
+            self._close_requested = True
+            ws = self._ws
+            self._ws = None
         if ws is None:
             return
         # WebSocket close only. No empty text frame and no end-of-audio frame.
         close_quietly(ws)
 
     def _connection(self) -> ClientConnection:
-        if self._ws is None:
+        with self._lock:
+            ws = self._ws
+        if ws is None:
             raise ConnectionError("Soniox socket is not connected.")
-        return self._ws
+        return ws

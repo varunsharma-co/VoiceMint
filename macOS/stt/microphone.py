@@ -21,6 +21,7 @@ class DefaultMicrophone:
         # Unbounded: a brief send stall must not drop blocks already captured.
         self._chunks: queue.Queue[bytes] = queue.Queue()
         self._warnings: queue.Queue[str] = queue.Queue()
+        self._lock = threading.Lock()
         self._stream: sd.InputStream | None = None
         self._running = False
         self._closed = False
@@ -30,8 +31,9 @@ class DefaultMicrophone:
         if threading.current_thread() is not threading.main_thread():
             raise RuntimeError("The default microphone must be opened on the main thread.")
 
-        self._closed = False
-        self._running = True
+        with self._lock:
+            self._closed = False
+            self._running = True
         self._discard_pending()
         device_name = "default input"
         try:
@@ -43,7 +45,11 @@ class DefaultMicrophone:
                 blocksize=self._settings.frames_per_block,
                 callback=self._on_audio,
             )
-            self._stream = stream
+            with self._lock:
+                if self._closed:
+                    close_quietly(stream)
+                    raise RuntimeError("Microphone closed while opening.")
+                self._stream = stream
             stream.start()
             opened_name = str(sd.query_devices(stream.device)["name"])
         except Exception as exc:
@@ -71,12 +77,11 @@ class DefaultMicrophone:
 
     def close(self) -> None:
         """Abort and close the active input stream idempotently."""
-        if self._closed:
-            return
-        self._closed = True
-        self._running = False
-        stream = self._stream
-        self._stream = None
+        with self._lock:
+            self._closed = True
+            self._running = False
+            stream = self._stream
+            self._stream = None
         if stream is None:
             return
         # Abort releases the device immediately so a later run can open it.
