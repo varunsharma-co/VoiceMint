@@ -3,6 +3,7 @@
 from .clipboard_injector import ClipboardInjector
 from .macos_clipboard import MacOSClipboardPort
 from .ports import (
+    AccessibilityPort,
     ClipboardPort,
     ClipboardSettings,
     PasteboardEntry,
@@ -12,6 +13,7 @@ from .ports import (
 )
 
 __all__ = [
+    "AccessibilityPort",
     "ClipboardInjector",
     "ClipboardPort",
     "ClipboardSettings",

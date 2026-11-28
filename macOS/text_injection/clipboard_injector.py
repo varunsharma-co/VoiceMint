@@ -73,6 +73,13 @@ class ClipboardInjector:
         payload = f"{pending} "
         self._buffer = ""
 
+        if not self._port.is_accessibility_trusted():
+            if self._logger is not None:
+                self._logger.warning(
+                    "Clipboard paste skipped: macOS Accessibility permission is not granted."
+                )
+            return False
+
         snapshot: PasteboardSnapshot | None = None
         try:
             snapshot = self._port.snapshot()

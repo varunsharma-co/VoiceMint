@@ -17,8 +17,19 @@ from stt import (
     TranscriptUpdate,
     TranscriptView,
 )
-from text_injection import TextInjector
+from text_injection import AccessibilityPort, TextInjector
 from utils import close_quietly, one_line
+
+_ACCESSIBILITY_INSTRUCTIONS = (
+    "Accessibility permission is required to paste dictated text (Cmd+V). "
+    "Grant access in System Settings → Privacy & Security → Accessibility; "
+    "VoiceMint will paste automatically once enabled."
+)
+_ACCESSIBILITY_PASTE_FAILED_MESSAGE = (
+    "Could not paste dictated text because macOS Accessibility permission is missing. "
+    "Grant access in System Settings → Privacy & Security → Accessibility; "
+    "your next dictation will paste automatically without restarting VoiceMint."
+)
 
 
 class SessionState(StrEnum):
@@ -90,6 +101,8 @@ class AppController:
         logger: logging.Logger | None = None,
         injector: TextInjector | None = None,
         silence_timeout_seconds: float | None = None,
+        accessibility_port: AccessibilityPort | None = None,
+        on_warning: Callable[[str], None] | None = None,
     ) -> None:
         self._api_key = api_key
         self._audio_factory = audio_factory
@@ -105,6 +118,8 @@ class AppController:
         self._logger = logger
         self._injector = injector
         self._silence_timeout_seconds = silence_timeout_seconds
+        self._accessibility_port = accessibility_port
+        self._on_warning = on_warning
 
         self._lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
@@ -115,6 +130,14 @@ class AppController:
         self._active_detector: SilenceDetector | None = None
         self._retiring_threads: set[threading.Thread] = set()
         self._shutting_down = False
+        self._session_accessibility_warned = False
+
+    def check_accessibility(self) -> bool:
+        """Check Accessibility trust on startup and notify the user if missing."""
+        if self._is_accessibility_trusted():
+            return True
+        self._report_missing_accessibility(_ACCESSIBILITY_INSTRUCTIONS, notify_gui=True)
+        return False
 
     @property
     def state(self) -> SessionState:
@@ -202,8 +225,11 @@ class AppController:
                 daemon=True,
             )
             self._active_thread = worker
+            self._session_accessibility_warned = False
 
         self._notify_state(SessionState.CONNECTING, version)
+        if not self._is_accessibility_trusted():
+            self._warn_missing_accessibility(_ACCESSIBILITY_INSTRUCTIONS)
         worker.start()
 
     def stop(self) -> None:
@@ -320,14 +346,22 @@ class AppController:
     def _flush_injector(self) -> None:
         self._run_injector("flush", lambda inj: inj.flush())
 
-    def _run_injector(self, action: str, fn: Callable[[TextInjector], object]) -> None:
+    def _run_injector(self, action: str, fn: Callable[[TextInjector], bool]) -> None:
         if self._injector is None:
             return
         try:
-            fn(self._injector)
+            succeeded = fn(self._injector)
         except Exception as exc:
             if self._logger is not None:
                 self._logger.error("Unexpected clipboard %s error: %s", action, one_line(exc))
+            return
+        if succeeded:
+            return
+        if not self._is_accessibility_trusted():
+            self._warn_missing_accessibility(_ACCESSIBILITY_PASTE_FAILED_MESSAGE)
+            return
+        if self._logger is not None:
+            self._logger.error("Clipboard %s failed", action)
 
     def _handle_connected(self, session: DictationSession) -> None:
         with self._lock:
@@ -388,10 +422,37 @@ class AppController:
 
         self._dispatch_to_main(apply)
 
+    def _is_accessibility_trusted(self) -> bool:
+        if self._accessibility_port is None:
+            return True
+        return self._accessibility_port.is_accessibility_trusted()
+
+    def _warn_missing_accessibility(self, message: str) -> None:
+        with self._lock:
+            already_alerted = self._session_accessibility_warned
+            self._session_accessibility_warned = True
+        self._report_missing_accessibility(message, notify_gui=not already_alerted)
+
+    def _report_missing_accessibility(self, message: str, *, notify_gui: bool) -> None:
+        if self._logger is not None:
+            self._logger.warning("%s", message)
+        self._view.warning(message)
+        if notify_gui:
+            self._notify_warning(message)
+
     def _notify_error(self, message: str) -> None:
-        if self._on_error is None:
+        self._notify_callback(self._on_error, message)
+
+    def _notify_warning(self, message: str) -> None:
+        self._notify_callback(self._on_warning, message)
+
+    def _notify_callback(
+        self,
+        callback: Callable[[str], None] | None,
+        message: str,
+    ) -> None:
+        if callback is None:
             return
-        callback = self._on_error
 
         def apply() -> None:
             with self._lock:

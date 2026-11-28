@@ -79,6 +79,7 @@ class MainWindow:
         self._on_start: Callable[[], None] = _noop
         self._on_stop: Callable[[], None] = _noop
         self._on_close: Callable[[], None] = _noop
+        self._on_ready: Callable[[], None] | None = None
 
         self._sigint_event = threading.Event()
         self._stopped_loop = False
@@ -100,11 +101,13 @@ class MainWindow:
         on_start: Callable[[], None],
         on_stop: Callable[[], None],
         on_close: Callable[[], None],
+        on_ready: Callable[[], None] | None = None,
     ) -> None:
-        """Attach controller callbacks for Start, Stop, and window/app shutdown."""
+        """Attach controller callbacks for Start, Stop, startup readiness, and shutdown."""
         self._on_start = on_start
         self._on_stop = on_stop
         self._on_close = on_close
+        self._on_ready = on_ready
 
     def render_state(self, state: SessionState) -> None:
         """Update status text, indicator color, and buttons without stealing focus."""
@@ -141,13 +144,20 @@ class MainWindow:
             self._window.setLevel_(level)
 
     def show_error(self, message: str) -> None:
-        """Display an inline status notice and native alert sheet without closing."""
+        """Display an inline status notice and native error alert sheet without closing."""
         if self._error_notice_label is not None:
             self._error_notice_label.setStringValue_(message)
             self._error_notice_label.setHidden_(False)
+        self._present_alert("VoiceMint Error", message)
+
+    def show_warning(self, message: str) -> None:
+        """Display a native warning alert sheet without closing."""
+        self._present_alert("VoiceMint Warning", message)
+
+    def _present_alert(self, title: str, message: str) -> None:
         alert = AppKit.NSAlert.alloc().init()
         alert.setAlertStyle_(AppKit.NSAlertStyleWarning)
-        alert.setMessageText_("VoiceMint Error")
+        alert.setMessageText_(title)
         alert.setInformativeText_(message)
         alert.addButtonWithTitle_("OK")
         if self._window is not None:
@@ -187,6 +197,8 @@ class MainWindow:
 
         window.makeKeyAndOrderFront_(None)
         app.activateIgnoringOtherApps_(True)
+        if self._on_ready is not None:
+            AppHelper.callAfter(self._on_ready)
         try:
             app.run()
         finally:

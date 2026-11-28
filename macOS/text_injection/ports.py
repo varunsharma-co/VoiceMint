@@ -35,8 +35,15 @@ class ClipboardSettings:
     clipboard_restore_delay_sec: float
 
 
-class ClipboardPort(Protocol):
-    """OS-boundary port abstracting pasteboard backup/write/restore and Cmd+V."""
+class AccessibilityPort(Protocol):
+    """OS-boundary port checking whether macOS Accessibility trust is granted."""
+
+    def is_accessibility_trusted(self) -> bool:
+        """Return True when the current process has Accessibility permission."""
+
+
+class ClipboardPort(AccessibilityPort, Protocol):
+    """OS-boundary port abstracting Accessibility trust, pasteboard backup/restore, and Cmd+V."""
 
     def snapshot(self) -> PasteboardSnapshot:
         """Capture all pasteboard items and their raw typed payloads."""

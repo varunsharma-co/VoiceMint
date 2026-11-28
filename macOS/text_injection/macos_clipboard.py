@@ -1,4 +1,7 @@
-"""macOS AppKit NSPasteboard and Quartz CGEvent adapter for clipboard injection."""
+"""macOS AppKit NSPasteboard, Quartz CGEvent, and Accessibility adapter."""
+
+import ctypes
+import ctypes.util
 
 import AppKit
 import Foundation
@@ -18,7 +21,22 @@ def _general_pasteboard() -> AppKit.NSPasteboard:
 
 
 class MacOSClipboardPort:
-    """Native macOS pasteboard snapshot/restore and Quartz Cmd+V keystroke port."""
+    """Native macOS pasteboard snapshot/restore, Quartz Cmd+V, and Accessibility port."""
+
+    def __init__(self) -> None:
+        library_path = (
+            ctypes.util.find_library("ApplicationServices")
+            or "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+        )
+        framework = ctypes.CDLL(library_path)
+        fn = framework.AXIsProcessTrusted
+        fn.argtypes = []
+        fn.restype = ctypes.c_bool
+        self._ax_is_process_trusted = fn
+
+    def is_accessibility_trusted(self) -> bool:
+        """Query macOS `AXIsProcessTrusted()` live so System Settings changes apply immediately."""
+        return bool(self._ax_is_process_trusted())
 
     def snapshot(self) -> PasteboardSnapshot:
         """Capture every pasteboard item and all its UTI data representations."""

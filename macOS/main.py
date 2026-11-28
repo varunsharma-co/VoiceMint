@@ -110,11 +110,13 @@ def build_controller(
     on_error: Callable[[str], None] | None = None,
     logger: logging.Logger | None = None,
     clipboard_port: ClipboardPort | None = None,
+    on_warning: Callable[[str], None] | None = None,
 ) -> AppController:
     """Wire application settings, live terminal view, and factories into `AppController`."""
     soniox_settings = build_soniox_settings(cfg)
+    port = clipboard_port if clipboard_port is not None else MacOSClipboardPort()
     injector = ClipboardInjector(
-        port=clipboard_port if clipboard_port is not None else MacOSClipboardPort(),
+        port=port,
         settings=build_clipboard_settings(cfg),
         logger=logger.getChild("text_injection") if logger is not None else None,
     )
@@ -132,6 +134,8 @@ def build_controller(
         logger=logger,
         injector=injector,
         silence_timeout_seconds=cfg.silence_timeout_seconds,
+        accessibility_port=port,
+        on_warning=on_warning,
     )
 
 
@@ -157,11 +161,13 @@ def main() -> int:
         dispatch_to_main=dispatch_to_appkit_main,
         on_error=window.show_error,
         logger=logger.getChild("ui.controller"),
+        on_warning=window.show_warning,
     )
     window.bind_handlers(
         on_start=controller.start,
         on_stop=controller.stop,
         on_close=controller.shutdown,
+        on_ready=controller.check_accessibility,
     )
     try:
         return window.run()
