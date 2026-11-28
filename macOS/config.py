@@ -47,6 +47,10 @@ SIGNAL_POLL_INTERVAL_SECONDS: float = 0.15
 WINDOW_WIDTH: int = 280
 WINDOW_HEIGHT: int = 300
 
+IDEAL_FLUSH_WORD_COUNT: int = 8
+FAILSAFE_FLUSH_MULTIPLIER: float = 1.6
+CLIPBOARD_RESTORE_DELAY_SEC: float = 0.5
+
 
 @dataclass(frozen=True)
 class AppConfig:
@@ -76,6 +80,9 @@ class AppConfig:
     signal_poll_interval_seconds: float
     window_width: int
     window_height: int
+    ideal_flush_word_count: int
+    failsafe_flush_multiplier: float
+    clipboard_restore_delay_sec: float
     log_keep_days: int
     app_logger_name: str
     log_format: str
@@ -117,6 +124,9 @@ def load_app_config(app_dir: Path = APP_DIR) -> AppConfig:
         signal_poll_interval_seconds=SIGNAL_POLL_INTERVAL_SECONDS,
         window_width=WINDOW_WIDTH,
         window_height=WINDOW_HEIGHT,
+        ideal_flush_word_count=IDEAL_FLUSH_WORD_COUNT,
+        failsafe_flush_multiplier=FAILSAFE_FLUSH_MULTIPLIER,
+        clipboard_restore_delay_sec=CLIPBOARD_RESTORE_DELAY_SEC,
         log_keep_days=LOG_KEEP_DAYS,
         app_logger_name=APP_LOGGER_NAME,
         log_format=LOG_FORMAT,

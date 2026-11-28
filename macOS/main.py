@@ -17,6 +17,12 @@ from stt import (
     SonioxSocket,
     TokenAssembler,
 )
+from text_injection import (
+    ClipboardInjector,
+    ClipboardPort,
+    ClipboardSettings,
+    MacOSClipboardPort,
+)
 from ui import (
     AppController,
     MainWindow,
@@ -67,6 +73,15 @@ def build_session_settings(cfg: AppConfig) -> SessionSettings:
     )
 
 
+def build_clipboard_settings(cfg: AppConfig) -> ClipboardSettings:
+    """Construct immutable clipboard injection settings from `cfg`."""
+    return ClipboardSettings(
+        ideal_flush_word_count=cfg.ideal_flush_word_count,
+        failsafe_flush_multiplier=cfg.failsafe_flush_multiplier,
+        clipboard_restore_delay_sec=cfg.clipboard_restore_delay_sec,
+    )
+
+
 def _build_socket(cfg: AppConfig, soniox_settings: SonioxSettings) -> ByteSocket:
     if cfg.stt_provider == "soniox":
         return SonioxSocket(soniox_settings)
@@ -94,9 +109,15 @@ def build_controller(
     dispatch_to_main: Callable[[Callable[[], None]], None] | None = None,
     on_error: Callable[[str], None] | None = None,
     logger: logging.Logger | None = None,
+    clipboard_port: ClipboardPort | None = None,
 ) -> AppController:
     """Wire application settings, live terminal view, and factories into `AppController`."""
     soniox_settings = build_soniox_settings(cfg)
+    injector = ClipboardInjector(
+        port=clipboard_port if clipboard_port is not None else MacOSClipboardPort(),
+        settings=build_clipboard_settings(cfg),
+        logger=logger.getChild("text_injection") if logger is not None else None,
+    )
     return AppController(
         api_key=cfg.soniox_api_key,
         audio_factory=lambda: _build_audio_source(cfg),
@@ -109,6 +130,7 @@ def build_controller(
         dispatch_to_main=dispatch_to_main,
         on_error=on_error,
         logger=logger,
+        injector=injector,
     )
 
 

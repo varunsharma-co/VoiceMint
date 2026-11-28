@@ -13,8 +13,10 @@ from stt import (
     SonioxSettings,
     TokenAssembler,
     TranscriptAssembler,
+    TranscriptUpdate,
     TranscriptView,
 )
+from text_injection import TextInjector
 from utils import close_quietly, one_line
 
 
@@ -82,6 +84,7 @@ class AppController:
         assembler_factory: Callable[[], TranscriptAssembler] = TokenAssembler,
         on_error: Callable[[str], None] | None = None,
         logger: logging.Logger | None = None,
+        injector: TextInjector | None = None,
     ) -> None:
         self._api_key = api_key
         self._audio_factory = audio_factory
@@ -95,6 +98,7 @@ class AppController:
         self._assembler_factory = assembler_factory
         self._on_error = on_error
         self._logger = logger
+        self._injector = injector
 
         self._lock = threading.Lock()
         self._state = SessionState.STOPPED
@@ -151,6 +155,7 @@ class AppController:
             soniox_settings=self._soniox_settings,
             assembler=assembler,
             on_connected=lambda: self._handle_connected(session_holder[0]),
+            on_transcript=self._handle_transcript,
         )
         session_holder.append(session)
 
@@ -197,6 +202,10 @@ class AppController:
         if self._logger is not None:
             self._logger.info("Stopping dictation session")
         session.stop()
+        current = threading.current_thread()
+        if worker is not None and worker is not current:
+            worker.join(timeout=self._shutdown_join_timeout_seconds)
+        self._flush_injector()
         self._notify_state(SessionState.STOPPED, version)
 
     def shutdown(self) -> None:
@@ -220,12 +229,29 @@ class AppController:
             self._logger.info("Shutting down dictation controller")
         if session is not None:
             session.stop()
-        if had_active:
-            self._notify_state(SessionState.STOPPED, version)
         current = threading.current_thread()
         for thread in threads_to_join:
             if thread is not current:
                 thread.join(timeout=self._shutdown_join_timeout_seconds)
+        self._flush_injector()
+        if had_active:
+            self._notify_state(SessionState.STOPPED, version)
+
+    def _handle_transcript(self, update: TranscriptUpdate) -> None:
+        if update.is_final:
+            self._run_injector("injection", lambda inj: inj.inject(update.text))
+
+    def _flush_injector(self) -> None:
+        self._run_injector("flush", lambda inj: inj.flush())
+
+    def _run_injector(self, action: str, fn: Callable[[TextInjector], object]) -> None:
+        if self._injector is None:
+            return
+        try:
+            fn(self._injector)
+        except Exception as exc:
+            if self._logger is not None:
+                self._logger.error("Unexpected clipboard %s error: %s", action, one_line(exc))
 
     def _handle_connected(self, session: DictationSession) -> None:
         with self._lock:
@@ -250,6 +276,7 @@ class AppController:
         except Exception as exc:
             observed_view.error(f"Unexpected dictation error: {one_line(exc)}")
         finally:
+            self._flush_injector()
             should_notify = False
             shutting_down = False
             version = 0
