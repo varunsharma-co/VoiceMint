@@ -43,6 +43,7 @@ SEND_POLL_TIMEOUT_SECONDS: float = 0.1
 SENDER_JOIN_TIMEOUT_SECONDS: float = 1.5
 SHUTDOWN_JOIN_TIMEOUT_SECONDS: float = 2.0
 SIGNAL_POLL_INTERVAL_SECONDS: float = 0.15
+SILENCE_TIMEOUT_SECONDS: float = 45.0
 
 WINDOW_WIDTH: int = 280
 WINDOW_HEIGHT: int = 300
@@ -78,6 +79,7 @@ class AppConfig:
     sender_join_timeout_seconds: float
     shutdown_join_timeout_seconds: float
     signal_poll_interval_seconds: float
+    silence_timeout_seconds: float
     window_width: int
     window_height: int
     ideal_flush_word_count: int
@@ -122,6 +124,7 @@ def load_app_config(app_dir: Path = APP_DIR) -> AppConfig:
         sender_join_timeout_seconds=SENDER_JOIN_TIMEOUT_SECONDS,
         shutdown_join_timeout_seconds=SHUTDOWN_JOIN_TIMEOUT_SECONDS,
         signal_poll_interval_seconds=SIGNAL_POLL_INTERVAL_SECONDS,
+        silence_timeout_seconds=SILENCE_TIMEOUT_SECONDS,
         window_width=WINDOW_WIDTH,
         window_height=WINDOW_HEIGHT,
         ideal_flush_word_count=IDEAL_FLUSH_WORD_COUNT,

@@ -22,6 +22,7 @@ from .providers import (
     build_soniox_handshake,
     parse_soniox_message,
 )
+from .silence import SilenceDetector
 
 __all__ = [
     "AudioSettings",
@@ -31,6 +32,7 @@ __all__ = [
     "DictationSession",
     "MicrophoneOpenError",
     "SessionSettings",
+    "SilenceDetector",
     "SonioxHandshake",
     "SonioxServerMessage",
     "SonioxSettings",

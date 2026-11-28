@@ -10,6 +10,7 @@ from stt import (
     ByteSocket,
     DictationSession,
     SessionSettings,
+    SilenceDetector,
     SonioxSettings,
     TokenAssembler,
     TranscriptAssembler,
@@ -60,6 +61,9 @@ class _ObservedTranscriptView:
             self._logger.warning("PortAudio warning: %s", text)
         self._inner.warning(text)
 
+    def notice(self, text: str) -> None:
+        self._inner.notice(text)
+
     def error(self, text: str) -> None:
         if self._logger is not None:
             self._logger.error("%s", text)
@@ -85,6 +89,7 @@ class AppController:
         on_error: Callable[[str], None] | None = None,
         logger: logging.Logger | None = None,
         injector: TextInjector | None = None,
+        silence_timeout_seconds: float | None = None,
     ) -> None:
         self._api_key = api_key
         self._audio_factory = audio_factory
@@ -99,12 +104,15 @@ class AppController:
         self._on_error = on_error
         self._logger = logger
         self._injector = injector
+        self._silence_timeout_seconds = silence_timeout_seconds
 
         self._lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
         self._state = SessionState.STOPPED
         self._state_version = 0
         self._active_session: DictationSession | None = None
         self._active_thread: threading.Thread | None = None
+        self._active_detector: SilenceDetector | None = None
         self._retiring_threads: set[threading.Thread] = set()
         self._shutting_down = False
 
@@ -116,6 +124,10 @@ class AppController:
 
     def start(self) -> None:
         """Open the microphone on this thread and start Soniox dictation in the background."""
+        with self._lifecycle_lock:
+            self._start_locked()
+
+    def _start_locked(self) -> None:
         with self._lock:
             if self._shutting_down or self._state is not SessionState.STOPPED:
                 return
@@ -155,9 +167,18 @@ class AppController:
             soniox_settings=self._soniox_settings,
             assembler=assembler,
             on_connected=lambda: self._handle_connected(session_holder[0]),
-            on_transcript=self._handle_transcript,
+            on_transcript=lambda update: self._handle_transcript(session_holder[0], update),
         )
         session_holder.append(session)
+        timeout_seconds = self._silence_timeout_seconds
+        detector = (
+            SilenceDetector(
+                on_timeout=lambda: self._handle_silence_timeout(session, timeout_seconds),
+                silence_timeout_seconds=timeout_seconds,
+            )
+            if timeout_seconds is not None
+            else None
+        )
 
         if session.prepare_microphone() is None:
             close_quietly(socket)
@@ -173,6 +194,7 @@ class AppController:
             self._state_version += 1
             version = self._state_version
             self._active_session = session
+            self._active_detector = detector
             worker = threading.Thread(
                 target=self._run_session,
                 args=(session, observed_view, session_errors),
@@ -186,58 +208,112 @@ class AppController:
 
     def stop(self) -> None:
         """Stop any connecting or listening session idempotently and return to Stopped."""
-        with self._lock:
-            if self._state is SessionState.STOPPED or self._active_session is None:
-                return
-            session = self._active_session
-            worker = self._active_thread
-            self._active_session = None
-            self._active_thread = None
-            if worker is not None:
-                self._retiring_threads.add(worker)
-            self._state = SessionState.STOPPED
-            self._state_version += 1
-            version = self._state_version
+        with self._lifecycle_lock:
+            with self._lock:
+                if self._state is SessionState.STOPPED or self._active_session is None:
+                    return
+                session, worker, version = self._stop_active_locked()
 
-        if self._logger is not None:
-            self._logger.info("Stopping dictation session")
+            if self._logger is not None:
+                self._logger.info("Stopping dictation session")
+            self._finish_stop(session, worker, version)
+
+    def shutdown(self) -> None:
+        """Stop any active session, join background threads, and prevent new starts."""
+        with self._lifecycle_lock:
+            with self._lock:
+                self._shutting_down = True
+                session = self._active_session
+                self._retire_active_locked()
+                threads_to_join = list(self._retiring_threads)
+                had_active = self._state is not SessionState.STOPPED
+                if had_active:
+                    self._state = SessionState.STOPPED
+                    self._state_version += 1
+                version = self._state_version
+
+            if self._logger is not None:
+                self._logger.info("Shutting down dictation controller")
+            if session is not None:
+                session.stop()
+            current = threading.current_thread()
+            for thread in threads_to_join:
+                if thread is not current:
+                    thread.join(timeout=self._shutdown_join_timeout_seconds)
+            self._flush_injector()
+            if had_active:
+                self._notify_state(SessionState.STOPPED, version)
+
+    def _stop_active_locked(self) -> tuple[DictationSession, threading.Thread | None, int]:
+        assert self._active_session is not None
+        session = self._active_session
+        worker = self._active_thread
+        self._retire_active_locked()
+        self._state = SessionState.STOPPED
+        self._state_version += 1
+        return session, worker, self._state_version
+
+    def _retire_active_locked(self) -> None:
+        self._cancel_active_detector_locked()
+        if self._active_thread is not None:
+            self._retiring_threads.add(self._active_thread)
+        self._active_session = None
+        self._active_thread = None
+
+    def _cancel_active_detector_locked(self) -> None:
+        if self._active_detector is not None:
+            self._active_detector.cancel()
+            self._active_detector = None
+
+    def _finish_stop(
+        self,
+        session: DictationSession,
+        worker: threading.Thread | None,
+        version: int,
+        *,
+        notice: str | None = None,
+    ) -> None:
         session.stop()
         current = threading.current_thread()
         if worker is not None and worker is not current:
             worker.join(timeout=self._shutdown_join_timeout_seconds)
         self._flush_injector()
+        if notice is not None:
+            self._view.notice(notice)
         self._notify_state(SessionState.STOPPED, version)
 
-    def shutdown(self) -> None:
-        """Stop any active session, join background threads, and prevent new starts."""
+    def _handle_silence_timeout(
+        self,
+        session: DictationSession,
+        timeout_seconds: float,
+    ) -> None:
+        with self._lifecycle_lock:
+            with self._lock:
+                if (
+                    self._shutting_down
+                    or self._active_session is not session
+                    or self._state is not SessionState.LISTENING
+                ):
+                    return
+                stopped_session, worker, version = self._stop_active_locked()
+
+            if self._logger is not None:
+                self._logger.info(
+                    "Silence timeout reached after %gs; stopping dictation session",
+                    timeout_seconds,
+                )
+            notice = f"Silence timeout reached ({timeout_seconds:g}s). Dictation stopped."
+            self._finish_stop(stopped_session, worker, version, notice=notice)
+
+    def _handle_transcript(
+        self,
+        session: DictationSession,
+        update: TranscriptUpdate,
+    ) -> None:
         with self._lock:
-            self._shutting_down = True
-            session = self._active_session
-            worker = self._active_thread
-            self._active_session = None
-            self._active_thread = None
-            if worker is not None:
-                self._retiring_threads.add(worker)
-            threads_to_join = list(self._retiring_threads)
-            had_active = self._state is not SessionState.STOPPED
-            if had_active:
-                self._state = SessionState.STOPPED
-                self._state_version += 1
-            version = self._state_version
-
-        if self._logger is not None:
-            self._logger.info("Shutting down dictation controller")
-        if session is not None:
-            session.stop()
-        current = threading.current_thread()
-        for thread in threads_to_join:
-            if thread is not current:
-                thread.join(timeout=self._shutdown_join_timeout_seconds)
-        self._flush_injector()
-        if had_active:
-            self._notify_state(SessionState.STOPPED, version)
-
-    def _handle_transcript(self, update: TranscriptUpdate) -> None:
+            detector = self._active_detector if self._active_session is session else None
+        if detector is not None:
+            detector.reset()
         if update.is_final:
             self._run_injector("injection", lambda inj: inj.inject(update.text))
 
@@ -260,6 +336,8 @@ class AppController:
             self._state = SessionState.LISTENING
             self._state_version += 1
             version = self._state_version
+            if self._active_detector is not None:
+                self._active_detector.start()
 
         if self._logger is not None:
             self._logger.info("Dictation session entered listening state")
@@ -287,6 +365,7 @@ class AppController:
                     self._active_thread = None
                 if self._active_session is session:
                     self._active_session = None
+                    self._cancel_active_detector_locked()
                     if self._state is not SessionState.STOPPED:
                         self._state = SessionState.STOPPED
                         self._state_version += 1

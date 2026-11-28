@@ -69,5 +69,8 @@ class TranscriptView(Protocol):
     def warning(self, text: str) -> None:
         """Report a non-fatal warning without tearing the open partial line."""
 
+    def notice(self, text: str) -> None:
+        """Close any open partial line and report a lifecycle notice."""
+
     def error(self, text: str) -> None:
         """Report a fatal session error."""

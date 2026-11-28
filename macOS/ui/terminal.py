@@ -64,8 +64,15 @@ class TranscriptPrinter:
         err.flush()
         self.redraw()
 
+    def notice(self, text: str) -> None:
+        """Close any open partial line and write a lifecycle notice."""
+        self._write_line(text)
+
     def error(self, text: str) -> None:
         """Close any open partial line and write a fatal error message."""
+        self._write_line(text)
+
+    def _write_line(self, text: str) -> None:
         self.end_partial_line()
         self._write(f"{text}\n")
 

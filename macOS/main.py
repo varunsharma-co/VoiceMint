@@ -131,6 +131,7 @@ def build_controller(
         on_error=on_error,
         logger=logger,
         injector=injector,
+        silence_timeout_seconds=cfg.silence_timeout_seconds,
     )
 
 
