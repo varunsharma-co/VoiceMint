@@ -11,7 +11,10 @@ import Foundation
 import objc
 from PyObjCTools import AppHelper
 
+from ._widgets import make_rounded_button
 from .controller import SessionState
+from .settings import SettingsFormInput, SettingsSaveResult, SettingsValues
+from .settings_window import SettingsWindow
 
 _STATE_APPEARANCE: dict[SessionState, tuple[str, Callable[[], AppKit.NSColor]]] = {
     SessionState.STOPPED: ("Stopped", AppKit.NSColor.systemRedColor),
@@ -43,6 +46,9 @@ class _WindowDelegate(Foundation.NSObject):  # type: ignore[misc]
 
     def onStop_(self, _sender: object) -> None:
         self._owner._on_stop()
+
+    def onSettings_(self, _sender: object) -> None:
+        self._owner._open_settings()
 
     def onToggleAlwaysOnTop_(self, sender: AppKit.NSButton) -> None:
         enabled = bool(sender.state() == AppKit.NSControlStateValueOn)
@@ -80,6 +86,9 @@ class MainWindow:
         self._on_stop: Callable[[], None] = _noop
         self._on_close: Callable[[], None] = _noop
         self._on_ready: Callable[[], None] | None = None
+        self._on_open_settings: Callable[[], SettingsValues] | None = None
+        self._on_save_settings: Callable[[SettingsFormInput], SettingsSaveResult] | None = None
+        self._on_cancel_settings: Callable[[], None] | None = None
 
         self._sigint_event = threading.Event()
         self._stopped_loop = False
@@ -87,6 +96,7 @@ class MainWindow:
         self._delegate: _WindowDelegate | None = None
         self._app: AppKit.NSApplication | None = None
         self._window: AppKit.NSWindow | None = None
+        self._settings_window: SettingsWindow | None = None
         self._indicator: AppKit.NSBox | None = None
         self._status_label: AppKit.NSTextField | None = None
         self._error_notice_label: AppKit.NSTextField | None = None
@@ -102,12 +112,22 @@ class MainWindow:
         on_stop: Callable[[], None],
         on_close: Callable[[], None],
         on_ready: Callable[[], None] | None = None,
+        on_open_settings: Callable[[], SettingsValues] | None = None,
+        on_save_settings: Callable[[SettingsFormInput], SettingsSaveResult] | None = None,
+        on_cancel_settings: Callable[[], None] | None = None,
     ) -> None:
-        """Attach controller callbacks for Start, Stop, startup readiness, and shutdown."""
+        """Attach controller callbacks for Start, Stop, Settings, readiness, and shutdown."""
         self._on_start = on_start
         self._on_stop = on_stop
         self._on_close = on_close
         self._on_ready = on_ready
+        self._on_open_settings = on_open_settings
+        self._on_save_settings = on_save_settings
+        self._on_cancel_settings = on_cancel_settings
+        if self._settings_button is not None:
+            self._settings_button.setEnabled_(
+                on_open_settings is not None and on_save_settings is not None
+            )
 
     def render_state(self, state: SessionState) -> None:
         """Update status text, indicator color, and buttons without stealing focus."""
@@ -174,16 +194,11 @@ class MainWindow:
         app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyRegular)
         self._app = app
 
-        delegate = _WindowDelegate.alloc().initWithOwner_(self)
+        window = self.prepare_window()
+        delegate = self._delegate
         assert delegate is not None
-        self._delegate = delegate
         app.setDelegate_(delegate)
         app.setMainMenu_(_build_main_menu())
-
-        window = self._build_window(delegate)
-        self._window = window
-        self._apply_always_on_top(self._always_on_top)
-        self.render_state(SessionState.STOPPED)
 
         previous_sigint = signal.getsignal(signal.SIGINT)
         signal.signal(signal.SIGINT, self._on_sigint)
@@ -259,10 +274,18 @@ class MainWindow:
         self._error_notice_label = error_notice
 
         button_x = float((self._width - 160) // 2)
-        start_button = _make_button("Start", button_x, 154.0, delegate, "onStart:")
-        stop_button = _make_button("Stop", button_x, 112.0, delegate, "onStop:")
-        settings_button = _make_button("Settings", button_x, 70.0, None, None)
-        settings_button.setEnabled_(False)
+        start_button = make_rounded_button(
+            "Start", button_x, 154.0, 160.0, 32.0, delegate, "onStart:"
+        )
+        stop_button = make_rounded_button(
+            "Stop", button_x, 112.0, 160.0, 32.0, delegate, "onStop:"
+        )
+        settings_button = make_rounded_button(
+            "Settings", button_x, 70.0, 160.0, 32.0, delegate, "onSettings:"
+        )
+        settings_button.setEnabled_(
+            self._on_open_settings is not None and self._on_save_settings is not None
+        )
 
         always_on_top = AppKit.NSButton.checkboxWithTitle_target_action_(
             "Always on Top", delegate, "onToggleAlwaysOnTop:"
@@ -280,6 +303,42 @@ class MainWindow:
         self._always_on_top_checkbox = always_on_top
         return window
 
+    def _open_settings(self) -> None:
+        if self._on_open_settings is None or self._on_save_settings is None:
+            return
+        if self._settings_window is not None and self._settings_window.is_open:
+            self._settings_window.focus(app=self._app)
+            return
+        values = self._on_open_settings()
+        if self._settings_window is None:
+            self._settings_window = SettingsWindow(
+                on_save=self._on_save_settings,
+                on_cancel=self._on_cancel_settings,
+                logger=(
+                    self._logger.getChild("settings")
+                    if self._logger is not None
+                    else None
+                ),
+            )
+        self._settings_window.open_with(
+            values,
+            app=self._app,
+            floating=self._always_on_top,
+        )
+
+    def prepare_window(self) -> AppKit.NSWindow:
+        """Create and initialize the Cocoa main window without starting the run loop."""
+        if self._window is not None:
+            return self._window
+        delegate = _WindowDelegate.alloc().initWithOwner_(self)
+        assert delegate is not None
+        self._delegate = delegate
+        window = self._build_window(delegate)
+        self._window = window
+        self._apply_always_on_top(self._always_on_top)
+        self.render_state(SessionState.STOPPED)
+        return window
+
     def _on_sigint(self, _signum: int, _frame: FrameType | None) -> None:
         self._sigint_event.set()
 
@@ -295,6 +354,9 @@ class MainWindow:
         if self._signal_timer is not None:
             self._signal_timer.invalidate()
             self._signal_timer = None
+
+        if self._settings_window is not None:
+            self._settings_window.close()
 
         self._on_close()
 
@@ -317,19 +379,6 @@ class MainWindow:
             )
             if wakeup is not None:
                 self._app.postEvent_atStart_(wakeup, True)
-
-
-def _make_button(
-    title: str,
-    x: float,
-    y: float,
-    target: object,
-    action: str | None,
-) -> AppKit.NSButton:
-    button = AppKit.NSButton.buttonWithTitle_target_action_(title, target, action)
-    button.setBezelStyle_(AppKit.NSBezelStyleRounded)
-    button.setFrame_(Foundation.NSMakeRect(x, y, 160.0, 32.0))
-    return button
 
 
 def _build_main_menu() -> AppKit.NSMenu:

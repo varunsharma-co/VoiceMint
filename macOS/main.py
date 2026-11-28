@@ -217,6 +217,9 @@ def main() -> int:
         on_stop=controller.stop,
         on_close=controller.shutdown,
         on_ready=controller.check_accessibility,
+        on_open_settings=controller.open_settings,
+        on_save_settings=controller.save_settings,
+        on_cancel_settings=controller.cancel_settings,
     )
     try:
         return window.run()

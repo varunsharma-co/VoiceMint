@@ -4,7 +4,6 @@ import logging
 import threading
 from collections.abc import Callable
 from enum import StrEnum
-from typing import Protocol
 
 from stt import (
     AudioSource,
@@ -22,6 +21,14 @@ from text_injection import AccessibilityPort, TextInjector
 from utils import close_quietly, one_line
 
 from .feedback import FeedbackPort
+from .settings import (
+    ConfigStorePort,
+    SettingsFormInput,
+    SettingsSaveResult,
+    SettingsValues,
+    save_settings_form,
+    snapshot_to_settings_values,
+)
 
 _NOTIFICATION_TITLE = "VoiceMint"
 _LISTENING_NOTIFICATION = "Listening..."
@@ -45,25 +52,6 @@ class SessionState(StrEnum):
     STOPPED = "stopped"
     CONNECTING = "connecting"
     LISTENING = "listening"
-
-
-class RuntimeConfigSnapshot(Protocol):
-    """Minimal immutable settings view consumed by `AppController`."""
-
-    @property
-    def silence_timeout_seconds(self) -> float:
-        """Configured inactivity timeout in seconds."""
-
-
-class ConfigStorePort(Protocol):
-    """Port for reading and reloading validated configuration snapshots."""
-
-    @property
-    def current(self) -> RuntimeConfigSnapshot:
-        """Return the active immutable configuration snapshot."""
-
-    def reload(self) -> bool:
-        """Reload configuration from disk, retaining last valid settings on error."""
 
 
 class _ObservedTranscriptView:
@@ -176,6 +164,22 @@ class AppController:
         """Return the current session state."""
         with self._lock:
             return self._state
+
+    def open_settings(self) -> SettingsValues:
+        """Reload from `ConfigStore` if available and return current Settings values."""
+        if self._config_store is None:
+            raise RuntimeError("Settings require a configured ConfigStore.")
+        self._config_store.reload()
+        return snapshot_to_settings_values(self._config_store.current)
+
+    def save_settings(self, form: SettingsFormInput) -> SettingsSaveResult:
+        """Validate `form` via `ConfigStore`, persist atomically, and return outcome."""
+        return save_settings_form(self._config_store, form, self._logger)
+
+    def cancel_settings(self) -> None:
+        """Discard unapplied Settings edits without modifying `ConfigStore`."""
+        if self._logger is not None:
+            self._logger.debug("Cancelled settings edits without saving")
 
     def start(self) -> None:
         """Open the microphone on this thread and start Soniox dictation in the background."""
