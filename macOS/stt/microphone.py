@@ -2,17 +2,22 @@
 
 import queue
 import threading
+from typing import Any
 
+import numpy as np
 import sounddevice as sd
+from numpy.typing import NDArray
 
-from constants import CHANNELS, FRAMES_PER_BLOCK, SAMPLE_RATE
-from session import MicrophoneOpenError
+from utils import close_quietly
+
+from .ports import AudioSettings, MicrophoneOpenError
 
 
 class DefaultMicrophone:
     """System default input. Open it on the main thread so macOS can show the permission dialog."""
 
-    def __init__(self) -> None:
+    def __init__(self, settings: AudioSettings) -> None:
+        self._settings = settings
         # Unbounded: a brief send stall must not drop blocks already captured.
         self._chunks: queue.Queue[bytes] = queue.Queue()
         self._warnings: queue.Queue[str] = queue.Queue()
@@ -21,6 +26,7 @@ class DefaultMicrophone:
         self._closed = False
 
     def open(self) -> str:
+        """Open the default microphone stream on the main thread and return its device name."""
         if threading.current_thread() is not threading.main_thread():
             raise RuntimeError("The default microphone must be opened on the main thread.")
 
@@ -31,10 +37,10 @@ class DefaultMicrophone:
         try:
             device_name = _default_input_name()
             stream = sd.InputStream(
-                samplerate=SAMPLE_RATE,
-                channels=CHANNELS,
+                samplerate=self._settings.sample_rate,
+                channels=self._settings.channels,
                 dtype="int16",
-                blocksize=FRAMES_PER_BLOCK,
+                blocksize=self._settings.frames_per_block,
                 callback=self._on_audio,
             )
             self._stream = stream
@@ -46,6 +52,7 @@ class DefaultMicrophone:
         return opened_name
 
     def take_warning(self) -> str | None:
+        """Pop the next queued PortAudio status warning, or return None."""
         try:
             return self._warnings.get_nowait()
         except queue.Empty:
@@ -56,12 +63,14 @@ class DefaultMicrophone:
         _drain(self._warnings)
 
     def read(self, timeout: float) -> bytes | None:
+        """Wait up to `timeout` seconds for the next captured PCM block."""
         try:
             return self._chunks.get(timeout=timeout)
         except queue.Empty:
             return None
 
     def close(self) -> None:
+        """Abort and close the active input stream idempotently."""
         if self._closed:
             return
         self._closed = True
@@ -76,12 +85,15 @@ class DefaultMicrophone:
             stream.abort()
         except Exception:
             pass
-        try:
-            stream.close()
-        except Exception:
-            pass
+        close_quietly(stream)
 
-    def _on_audio(self, indata, _frames, _time_info, status) -> None:
+    def _on_audio(
+        self,
+        indata: NDArray[np.int16],
+        _frames: int,
+        _time_info: Any,
+        status: sd.CallbackFlags,
+    ) -> None:
         # Native int16 on Apple Silicon is already little-endian pcm_s16le.
         # tobytes() copies the block; PortAudio reuses the buffer after return.
         if not self._running:
@@ -91,7 +103,7 @@ class DefaultMicrophone:
         self._chunks.put(indata.tobytes())
 
 
-def _drain(pending: queue.Queue) -> None:
+def _drain(pending: queue.Queue[Any]) -> None:
     while True:
         try:
             pending.get_nowait()

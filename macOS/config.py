@@ -1,0 +1,89 @@
+"""Central configuration, defaults, active providers, and `.env` secret loading."""
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+APP_DIR: Path = Path(__file__).resolve().parent
+
+AUDIO_PROVIDER: str = "sounddevice"
+STT_PROVIDER: str = "soniox"
+
+SAMPLE_RATE: int = 16_000
+CHANNELS: int = 1
+BLOCK_DURATION_SECONDS: float = 0.1
+FRAMES_PER_BLOCK: int = int(SAMPLE_RATE * BLOCK_DURATION_SECONDS)
+
+SONIOX_WEBSOCKET_URL: str = "wss://stt-rt.soniox.com/transcribe-websocket"
+SONIOX_MODEL: str = "stt-rt-v5"
+LANGUAGE_HINTS: tuple[str, ...] = ("en",)
+LANGUAGE_HINTS_STRICT: bool = True
+ENABLE_LANGUAGE_IDENTIFICATION: bool = False
+ENABLE_SPEAKER_DIARIZATION: bool = False
+ENABLE_ENDPOINT_DETECTION: bool = True
+MAX_ENDPOINT_DELAY_MS: int = 1000
+AUDIO_FORMAT: str = "pcm_s16le"
+PING_INTERVAL_SECONDS: int = 20
+PING_TIMEOUT_SECONDS: int = 30
+
+RECEIVE_TIMEOUT_SECONDS: float = 1.0
+SEND_POLL_TIMEOUT_SECONDS: float = 0.1
+SENDER_JOIN_TIMEOUT_SECONDS: float = 1.5
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    """Immutable snapshot of application settings and loaded secrets."""
+
+    audio_provider: str
+    stt_provider: str
+    soniox_api_key: str
+    sample_rate: int
+    channels: int
+    frames_per_block: int
+    soniox_websocket_url: str
+    soniox_model: str
+    language_hints: tuple[str, ...]
+    language_hints_strict: bool
+    enable_language_identification: bool
+    enable_speaker_diarization: bool
+    enable_endpoint_detection: bool
+    max_endpoint_delay_ms: int
+    audio_format: str
+    ping_interval_seconds: int
+    ping_timeout_seconds: int
+    receive_timeout_seconds: float
+    send_poll_timeout_seconds: float
+    sender_join_timeout_seconds: float
+
+
+def load_app_config(app_dir: Path = APP_DIR) -> AppConfig:
+    """Load `.env` from `app_dir` once and return immutable application settings."""
+    load_dotenv(app_dir / ".env")
+    return AppConfig(
+        audio_provider=AUDIO_PROVIDER,
+        stt_provider=STT_PROVIDER,
+        soniox_api_key=os.environ.get("SONIOX_API_KEY", ""),
+        sample_rate=SAMPLE_RATE,
+        channels=CHANNELS,
+        frames_per_block=FRAMES_PER_BLOCK,
+        soniox_websocket_url=SONIOX_WEBSOCKET_URL,
+        soniox_model=SONIOX_MODEL,
+        language_hints=LANGUAGE_HINTS,
+        language_hints_strict=LANGUAGE_HINTS_STRICT,
+        enable_language_identification=ENABLE_LANGUAGE_IDENTIFICATION,
+        enable_speaker_diarization=ENABLE_SPEAKER_DIARIZATION,
+        enable_endpoint_detection=ENABLE_ENDPOINT_DETECTION,
+        max_endpoint_delay_ms=MAX_ENDPOINT_DELAY_MS,
+        audio_format=AUDIO_FORMAT,
+        ping_interval_seconds=PING_INTERVAL_SECONDS,
+        ping_timeout_seconds=PING_TIMEOUT_SECONDS,
+        receive_timeout_seconds=RECEIVE_TIMEOUT_SECONDS,
+        send_poll_timeout_seconds=SEND_POLL_TIMEOUT_SECONDS,
+        sender_join_timeout_seconds=SENDER_JOIN_TIMEOUT_SECONDS,
+    )
+
+
+CONFIG: AppConfig = load_app_config()
