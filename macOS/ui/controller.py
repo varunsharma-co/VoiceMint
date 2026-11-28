@@ -1,5 +1,6 @@
 """GUI-agnostic session coordinator managing dictation states and main-thread UI updates."""
 
+import logging
 import threading
 from collections.abc import Callable
 from enum import StrEnum
@@ -25,6 +26,45 @@ class SessionState(StrEnum):
     LISTENING = "listening"
 
 
+class _ObservedTranscriptView:
+    """Forward terminal output while logging lifecycle, warnings, and errors."""
+
+    def __init__(
+        self,
+        inner: TranscriptView,
+        logger: logging.Logger | None,
+        on_error: Callable[[str], None],
+    ) -> None:
+        self._inner = inner
+        self._logger = logger
+        self._on_error = on_error
+
+    def listening(self, device_name: str) -> None:
+        if self._logger is not None:
+            self._logger.info("Listening on %s", device_name)
+        self._inner.listening(device_name)
+
+    def partial_line(self, text: str) -> None:
+        self._inner.partial_line(text)
+
+    def final_utterance(self, text: str) -> None:
+        self._inner.final_utterance(text)
+
+    def end_partial_line(self) -> None:
+        self._inner.end_partial_line()
+
+    def warning(self, text: str) -> None:
+        if self._logger is not None:
+            self._logger.warning("PortAudio warning: %s", text)
+        self._inner.warning(text)
+
+    def error(self, text: str) -> None:
+        if self._logger is not None:
+            self._logger.error("%s", text)
+        self._inner.error(text)
+        self._on_error(text)
+
+
 class AppController:
     """Coordinate DictationSession lifecycle, thread safety, and UI state dispatch."""
 
@@ -40,6 +80,8 @@ class AppController:
         shutdown_join_timeout_seconds: float,
         dispatch_to_main: Callable[[Callable[[], None]], None] | None = None,
         assembler_factory: Callable[[], TranscriptAssembler] = TokenAssembler,
+        on_error: Callable[[str], None] | None = None,
+        logger: logging.Logger | None = None,
     ) -> None:
         self._api_key = api_key
         self._audio_factory = audio_factory
@@ -51,6 +93,8 @@ class AppController:
         self._shutdown_join_timeout_seconds = shutdown_join_timeout_seconds
         self._dispatch_to_main = dispatch_to_main or _invoke_direct
         self._assembler_factory = assembler_factory
+        self._on_error = on_error
+        self._logger = logger
 
         self._lock = threading.Lock()
         self._state = SessionState.STOPPED
@@ -72,12 +116,29 @@ class AppController:
             if self._shutting_down or self._state is not SessionState.STOPPED:
                 return
 
+        if self._logger is not None:
+            self._logger.info("Starting dictation session")
+        session_errors: list[str] = []
+        dispatch_errors_immediately = True
+
+        def handle_session_error(message: str) -> None:
+            if dispatch_errors_immediately:
+                self._notify_error(message)
+            else:
+                session_errors.append(message)
+
+        observed_view = _ObservedTranscriptView(
+            inner=self._view,
+            logger=self._logger,
+            on_error=handle_session_error,
+        )
+
         try:
             audio = self._audio_factory()
             socket = self._socket_factory()
             assembler = self._assembler_factory()
         except Exception as exc:
-            self._view.error(f"Could not initialize session: {one_line(exc)}")
+            observed_view.error(f"Could not initialize session: {one_line(exc)}")
             return
 
         session_holder: list[DictationSession] = []
@@ -85,7 +146,7 @@ class AppController:
             api_key=self._api_key,
             audio=audio,
             socket=socket,
-            view=self._view,
+            view=observed_view,
             session_settings=self._session_settings,
             soniox_settings=self._soniox_settings,
             assembler=assembler,
@@ -97,6 +158,7 @@ class AppController:
             close_quietly(socket)
             return
 
+        dispatch_errors_immediately = False
         with self._lock:
             if self._shutting_down or self._state is not SessionState.STOPPED:
                 close_quietly(audio)
@@ -108,7 +170,7 @@ class AppController:
             self._active_session = session
             worker = threading.Thread(
                 target=self._run_session,
-                args=(session,),
+                args=(session, observed_view, session_errors),
                 name="voicemint-session",
                 daemon=True,
             )
@@ -132,6 +194,8 @@ class AppController:
             self._state_version += 1
             version = self._state_version
 
+        if self._logger is not None:
+            self._logger.info("Stopping dictation session")
         session.stop()
         self._notify_state(SessionState.STOPPED, version)
 
@@ -152,6 +216,8 @@ class AppController:
                 self._state_version += 1
             version = self._state_version
 
+        if self._logger is not None:
+            self._logger.info("Shutting down dictation controller")
         if session is not None:
             session.stop()
         if had_active:
@@ -169,13 +235,23 @@ class AppController:
             self._state_version += 1
             version = self._state_version
 
+        if self._logger is not None:
+            self._logger.info("Dictation session entered listening state")
         self._notify_state(SessionState.LISTENING, version)
 
-    def _run_session(self, session: DictationSession) -> None:
+    def _run_session(
+        self,
+        session: DictationSession,
+        observed_view: _ObservedTranscriptView,
+        session_errors: list[str],
+    ) -> None:
         try:
             session.run()
+        except Exception as exc:
+            observed_view.error(f"Unexpected dictation error: {one_line(exc)}")
         finally:
             should_notify = False
+            shutting_down = False
             version = 0
             current = threading.current_thread()
             with self._lock:
@@ -189,8 +265,13 @@ class AppController:
                         self._state_version += 1
                         version = self._state_version
                         should_notify = True
+                shutting_down = self._shutting_down
             if should_notify:
+                if self._logger is not None:
+                    self._logger.info("Dictation session stopped")
                 self._notify_state(SessionState.STOPPED, version)
+                if not shutting_down and session_errors:
+                    self._notify_error(session_errors[0])
 
     def _notify_state(self, state: SessionState, version: int) -> None:
         def apply() -> None:
@@ -198,6 +279,19 @@ class AppController:
                 if self._state_version != version:
                     return
             self._on_state_change(state)
+
+        self._dispatch_to_main(apply)
+
+    def _notify_error(self, message: str) -> None:
+        if self._on_error is None:
+            return
+        callback = self._on_error
+
+        def apply() -> None:
+            with self._lock:
+                if self._shutting_down:
+                    return
+            callback(message)
 
         self._dispatch_to_main(apply)
 

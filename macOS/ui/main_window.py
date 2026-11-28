@@ -1,5 +1,6 @@
 """Native macOS AppKit main window and Cocoa event loop runner."""
 
+import logging
 import signal
 import threading
 from collections.abc import Callable
@@ -43,6 +44,10 @@ class _WindowDelegate(Foundation.NSObject):  # type: ignore[misc]
     def onStop_(self, _sender: object) -> None:
         self._owner._on_stop()
 
+    def onToggleAlwaysOnTop_(self, sender: AppKit.NSButton) -> None:
+        enabled = bool(sender.state() == AppKit.NSControlStateValueOn)
+        self._owner.set_always_on_top(enabled)
+
     def onSignalTick_(self, _timer: object) -> None:
         self._owner._poll_sigint()
 
@@ -58,26 +63,36 @@ class _WindowDelegate(Foundation.NSObject):  # type: ignore[misc]
 
 
 class MainWindow:
-    """Compact AppKit control window with status indicator, Start, Stop, and Settings."""
+    """Compact AppKit control window with status indicator, controls, and Always on Top."""
 
-    def __init__(self, width: int, height: int, signal_poll_interval_seconds: float) -> None:
+    def __init__(
+        self,
+        width: int,
+        height: int,
+        signal_poll_interval_seconds: float,
+        logger: logging.Logger | None = None,
+    ) -> None:
         self._width = width
         self._height = height
         self._signal_poll_interval_seconds = signal_poll_interval_seconds
+        self._logger = logger
         self._on_start: Callable[[], None] = _noop
         self._on_stop: Callable[[], None] = _noop
         self._on_close: Callable[[], None] = _noop
 
         self._sigint_event = threading.Event()
         self._stopped_loop = False
+        self._always_on_top = False
         self._delegate: _WindowDelegate | None = None
         self._app: AppKit.NSApplication | None = None
         self._window: AppKit.NSWindow | None = None
         self._indicator: AppKit.NSBox | None = None
         self._status_label: AppKit.NSTextField | None = None
+        self._error_notice_label: AppKit.NSTextField | None = None
         self._start_button: AppKit.NSButton | None = None
         self._stop_button: AppKit.NSButton | None = None
         self._settings_button: AppKit.NSButton | None = None
+        self._always_on_top_checkbox: AppKit.NSButton | None = None
         self._signal_timer: Foundation.NSTimer | None = None
 
     def bind_handlers(
@@ -92,7 +107,7 @@ class MainWindow:
         self._on_close = on_close
 
     def render_state(self, state: SessionState) -> None:
-        """Update the status text, color indicator, and button states on the main thread."""
+        """Update status text, indicator color, and buttons without stealing focus."""
         label_text, color_fn = _STATE_APPEARANCE[state]
         if self._status_label is not None:
             self._status_label.setStringValue_(label_text)
@@ -102,6 +117,43 @@ class MainWindow:
             self._start_button.setEnabled_(state is SessionState.STOPPED)
         if self._stop_button is not None:
             self._stop_button.setEnabled_(state is not SessionState.STOPPED)
+        if state is not SessionState.STOPPED and self._error_notice_label is not None:
+            self._error_notice_label.setStringValue_("")
+            self._error_notice_label.setHidden_(True)
+
+    def set_always_on_top(self, enabled: bool) -> None:
+        """Toggle floating window level without stealing focus from external apps."""
+        self._apply_always_on_top(enabled)
+        if self._logger is not None:
+            self._logger.info("Always on Top %s", "enabled" if enabled else "disabled")
+
+    def _apply_always_on_top(self, enabled: bool) -> None:
+        self._always_on_top = enabled
+        if self._always_on_top_checkbox is not None:
+            state = (
+                AppKit.NSControlStateValueOn if enabled else AppKit.NSControlStateValueOff
+            )
+            self._always_on_top_checkbox.setState_(state)
+        if self._window is not None:
+            level = (
+                AppKit.NSFloatingWindowLevel if enabled else AppKit.NSNormalWindowLevel
+            )
+            self._window.setLevel_(level)
+
+    def show_error(self, message: str) -> None:
+        """Display an inline status notice and native alert sheet without closing."""
+        if self._error_notice_label is not None:
+            self._error_notice_label.setStringValue_(message)
+            self._error_notice_label.setHidden_(False)
+        alert = AppKit.NSAlert.alloc().init()
+        alert.setAlertStyle_(AppKit.NSAlertStyleWarning)
+        alert.setMessageText_("VoiceMint Error")
+        alert.setInformativeText_(message)
+        alert.addButtonWithTitle_("OK")
+        if self._window is not None:
+            alert.beginSheetModalForWindow_completionHandler_(self._window, None)
+        else:
+            alert.runModal()
 
     def run(self) -> int:
         """Initialize Cocoa UI, run the NSApplication event loop, and exit cleanly."""
@@ -120,6 +172,7 @@ class MainWindow:
 
         window = self._build_window(delegate)
         self._window = window
+        self._apply_always_on_top(self._always_on_top)
         self.render_state(SessionState.STOPPED)
 
         previous_sigint = signal.getsignal(signal.SIGINT)
@@ -156,6 +209,8 @@ class MainWindow:
         )
         window.setTitle_("VoiceMint")
         window.setReleasedWhenClosed_(False)
+        window.setHidesOnDeactivate_(False)
+        window.setLevel_(AppKit.NSNormalWindowLevel)
         window.setDelegate_(delegate)
         window.center()
 
@@ -163,7 +218,7 @@ class MainWindow:
         assert content is not None
 
         indicator = AppKit.NSBox.alloc().initWithFrame_(
-            Foundation.NSMakeRect(76.0, float(self._height - 66), 14.0, 14.0)
+            Foundation.NSMakeRect(76.0, float(self._height - 54), 14.0, 14.0)
         )
         indicator.setBoxType_(AppKit.NSBoxCustom)
         indicator.setBorderWidth_(0.0)
@@ -174,24 +229,43 @@ class MainWindow:
 
         status_label = AppKit.NSTextField.labelWithString_("Stopped")
         status_label.setFrame_(
-            Foundation.NSMakeRect(98.0, float(self._height - 70), 140.0, 22.0)
+            Foundation.NSMakeRect(98.0, float(self._height - 58), 140.0, 22.0)
         )
         status_label.setFont_(AppKit.NSFont.boldSystemFontOfSize_(15.0))
         content.addSubview_(status_label)
         self._status_label = status_label
 
+        error_notice = AppKit.NSTextField.wrappingLabelWithString_("")
+        error_notice.setFrame_(
+            Foundation.NSMakeRect(20.0, float(self._height - 102), float(self._width - 40), 36.0)
+        )
+        error_notice.setFont_(AppKit.NSFont.systemFontOfSize_(11.0))
+        error_notice.setTextColor_(AppKit.NSColor.systemRedColor())
+        error_notice.setAlignment_(AppKit.NSTextAlignmentCenter)
+        error_notice.setHidden_(True)
+        content.addSubview_(error_notice)
+        self._error_notice_label = error_notice
+
         button_x = float((self._width - 160) // 2)
-        start_button = _make_button("Start", button_x, 128.0, delegate, "onStart:")
-        stop_button = _make_button("Stop", button_x, 84.0, delegate, "onStop:")
-        settings_button = _make_button("Settings", button_x, 40.0, None, None)
+        start_button = _make_button("Start", button_x, 154.0, delegate, "onStart:")
+        stop_button = _make_button("Stop", button_x, 112.0, delegate, "onStop:")
+        settings_button = _make_button("Settings", button_x, 70.0, None, None)
         settings_button.setEnabled_(False)
+
+        always_on_top = AppKit.NSButton.checkboxWithTitle_target_action_(
+            "Always on Top", delegate, "onToggleAlwaysOnTop:"
+        )
+        always_on_top.setFrame_(Foundation.NSMakeRect(button_x, 28.0, 160.0, 24.0))
+        always_on_top.setState_(AppKit.NSControlStateValueOff)
 
         content.addSubview_(start_button)
         content.addSubview_(stop_button)
         content.addSubview_(settings_button)
+        content.addSubview_(always_on_top)
         self._start_button = start_button
         self._stop_button = stop_button
         self._settings_button = settings_button
+        self._always_on_top_checkbox = always_on_top
         return window
 
     def _on_sigint(self, _signum: int, _frame: FrameType | None) -> None:

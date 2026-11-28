@@ -6,7 +6,17 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from utils import AppPaths, resolve_app_paths
+
 APP_DIR: Path = Path(__file__).resolve().parent
+
+CONFIG_FILE_NAME: str = "config.json"
+HISTORY_FILE_NAME: str = "history.json"
+LOG_DIR_NAME: str = "logs"
+LOG_FILE_NAME: str = "VoiceMint_Logs"
+LOG_KEEP_DAYS: int = 7
+APP_LOGGER_NAME: str = "voicemint"
+LOG_FORMAT: str = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 
 AUDIO_PROVIDER: str = "sounddevice"
 STT_PROVIDER: str = "soniox"
@@ -35,7 +45,7 @@ SHUTDOWN_JOIN_TIMEOUT_SECONDS: float = 2.0
 SIGNAL_POLL_INTERVAL_SECONDS: float = 0.15
 
 WINDOW_WIDTH: int = 280
-WINDOW_HEIGHT: int = 260
+WINDOW_HEIGHT: int = 300
 
 
 @dataclass(frozen=True)
@@ -66,11 +76,22 @@ class AppConfig:
     signal_poll_interval_seconds: float
     window_width: int
     window_height: int
+    log_keep_days: int
+    app_logger_name: str
+    log_format: str
+    paths: AppPaths
 
 
 def load_app_config(app_dir: Path = APP_DIR) -> AppConfig:
     """Load `.env` from `app_dir` once and return immutable application settings."""
     load_dotenv(app_dir / ".env")
+    paths = resolve_app_paths(
+        app_dir,
+        log_dir_name=LOG_DIR_NAME,
+        log_file_name=LOG_FILE_NAME,
+        config_file_name=CONFIG_FILE_NAME,
+        history_file_name=HISTORY_FILE_NAME,
+    )
     return AppConfig(
         audio_provider=AUDIO_PROVIDER,
         stt_provider=STT_PROVIDER,
@@ -96,6 +117,10 @@ def load_app_config(app_dir: Path = APP_DIR) -> AppConfig:
         signal_poll_interval_seconds=SIGNAL_POLL_INTERVAL_SECONDS,
         window_width=WINDOW_WIDTH,
         window_height=WINDOW_HEIGHT,
+        log_keep_days=LOG_KEEP_DAYS,
+        app_logger_name=APP_LOGGER_NAME,
+        log_format=LOG_FORMAT,
+        paths=paths,
     )
 
 

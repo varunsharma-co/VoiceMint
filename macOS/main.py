@@ -1,5 +1,6 @@
 """Launch the macOS VoiceMint AppKit window and live terminal dictation."""
 
+import logging
 import sys
 from collections.abc import Callable
 from typing import TextIO
@@ -23,6 +24,7 @@ from ui import (
     TranscriptPrinter,
     dispatch_to_appkit_main,
 )
+from utils import configure_logging
 
 
 def _build_audio_source(cfg: AppConfig) -> AudioSource:
@@ -90,6 +92,8 @@ def build_controller(
     writer: TextIO,
     on_state_change: Callable[[SessionState], None],
     dispatch_to_main: Callable[[Callable[[], None]], None] | None = None,
+    on_error: Callable[[str], None] | None = None,
+    logger: logging.Logger | None = None,
 ) -> AppController:
     """Wire application settings, live terminal view, and factories into `AppController`."""
     soniox_settings = build_soniox_settings(cfg)
@@ -103,28 +107,43 @@ def build_controller(
         on_state_change=on_state_change,
         shutdown_join_timeout_seconds=cfg.shutdown_join_timeout_seconds,
         dispatch_to_main=dispatch_to_main,
+        on_error=on_error,
+        logger=logger,
     )
 
 
 def main() -> int:
     """Entry point for the macOS VoiceMint AppKit application."""
+    logger = configure_logging(
+        CONFIG.paths.log_file,
+        log_keep_days=CONFIG.log_keep_days,
+        logger_name=CONFIG.app_logger_name,
+        log_format=CONFIG.log_format,
+    )
+    logger.info("Starting VoiceMint macOS application")
     window = MainWindow(
         width=CONFIG.window_width,
         height=CONFIG.window_height,
         signal_poll_interval_seconds=CONFIG.signal_poll_interval_seconds,
+        logger=logger.getChild("ui.main_window"),
     )
     controller = build_controller(
         CONFIG,
         sys.stdout,
         on_state_change=window.render_state,
         dispatch_to_main=dispatch_to_appkit_main,
+        on_error=window.show_error,
+        logger=logger.getChild("ui.controller"),
     )
     window.bind_handlers(
         on_start=controller.start,
         on_stop=controller.stop,
         on_close=controller.shutdown,
     )
-    return window.run()
+    try:
+        return window.run()
+    finally:
+        logger.info("VoiceMint macOS application exited")
 
 
 if __name__ == "__main__":
