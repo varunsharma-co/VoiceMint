@@ -25,6 +25,8 @@ from text_injection import (
 )
 from ui import (
     AppController,
+    FeedbackPort,
+    MacOSFeedbackPort,
     MainWindow,
     SessionState,
     TranscriptPrinter,
@@ -111,6 +113,7 @@ def build_controller(
     logger: logging.Logger | None = None,
     clipboard_port: ClipboardPort | None = None,
     on_warning: Callable[[str], None] | None = None,
+    feedback_port: FeedbackPort | None = None,
 ) -> AppController:
     """Wire application settings, live terminal view, and factories into `AppController`."""
     soniox_settings = build_soniox_settings(cfg)
@@ -119,6 +122,16 @@ def build_controller(
         port=port,
         settings=build_clipboard_settings(cfg),
         logger=logger.getChild("text_injection") if logger is not None else None,
+    )
+    feedback = (
+        feedback_port
+        if feedback_port is not None
+        else MacOSFeedbackPort(
+            start_chime_path=cfg.paths.start_chime_file,
+            stop_chime_path=cfg.paths.stop_chime_file,
+            notification_timeout_seconds=cfg.notification_timeout_seconds,
+            logger=logger.getChild("ui.feedback") if logger is not None else None,
+        )
     )
     return AppController(
         api_key=cfg.soniox_api_key,
@@ -136,6 +149,7 @@ def build_controller(
         silence_timeout_seconds=cfg.silence_timeout_seconds,
         accessibility_port=port,
         on_warning=on_warning,
+        feedback_port=feedback,
     )
 
 

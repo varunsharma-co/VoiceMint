@@ -14,6 +14,9 @@ CONFIG_FILE_NAME: str = "config.json"
 HISTORY_FILE_NAME: str = "history.json"
 LOG_DIR_NAME: str = "logs"
 LOG_FILE_NAME: str = "VoiceMint_Logs"
+ASSETS_DIR_NAME: str = "assets"
+START_CHIME_FILE_NAME: str = "start.wav"
+STOP_CHIME_FILE_NAME: str = "stop.wav"
 LOG_KEEP_DAYS: int = 7
 APP_LOGGER_NAME: str = "voicemint"
 LOG_FORMAT: str = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
@@ -51,6 +54,7 @@ WINDOW_HEIGHT: int = 300
 IDEAL_FLUSH_WORD_COUNT: int = 8
 FAILSAFE_FLUSH_MULTIPLIER: float = 1.6
 CLIPBOARD_RESTORE_DELAY_SEC: float = 0.5
+NOTIFICATION_TIMEOUT_SECONDS: float = 5.0
 
 
 @dataclass(frozen=True)
@@ -85,6 +89,7 @@ class AppConfig:
     ideal_flush_word_count: int
     failsafe_flush_multiplier: float
     clipboard_restore_delay_sec: float
+    notification_timeout_seconds: float
     log_keep_days: int
     app_logger_name: str
     log_format: str
@@ -100,6 +105,9 @@ def load_app_config(app_dir: Path = APP_DIR) -> AppConfig:
         log_file_name=LOG_FILE_NAME,
         config_file_name=CONFIG_FILE_NAME,
         history_file_name=HISTORY_FILE_NAME,
+        assets_dir_name=ASSETS_DIR_NAME,
+        start_chime_file_name=START_CHIME_FILE_NAME,
+        stop_chime_file_name=STOP_CHIME_FILE_NAME,
     )
     return AppConfig(
         audio_provider=AUDIO_PROVIDER,
@@ -130,6 +138,7 @@ def load_app_config(app_dir: Path = APP_DIR) -> AppConfig:
         ideal_flush_word_count=IDEAL_FLUSH_WORD_COUNT,
         failsafe_flush_multiplier=FAILSAFE_FLUSH_MULTIPLIER,
         clipboard_restore_delay_sec=CLIPBOARD_RESTORE_DELAY_SEC,
+        notification_timeout_seconds=NOTIFICATION_TIMEOUT_SECONDS,
         log_keep_days=LOG_KEEP_DAYS,
         app_logger_name=APP_LOGGER_NAME,
         log_format=LOG_FORMAT,

@@ -20,6 +20,12 @@ from stt import (
 from text_injection import AccessibilityPort, TextInjector
 from utils import close_quietly, one_line
 
+from .feedback import FeedbackPort
+
+_NOTIFICATION_TITLE = "VoiceMint"
+_LISTENING_NOTIFICATION = "Listening..."
+_STOPPED_NOTIFICATION = "Dictation stopped."
+
 _ACCESSIBILITY_INSTRUCTIONS = (
     "Accessibility permission is required to paste dictated text (Cmd+V). "
     "Grant access in System Settings → Privacy & Security → Accessibility; "
@@ -103,6 +109,7 @@ class AppController:
         silence_timeout_seconds: float | None = None,
         accessibility_port: AccessibilityPort | None = None,
         on_warning: Callable[[str], None] | None = None,
+        feedback_port: FeedbackPort | None = None,
     ) -> None:
         self._api_key = api_key
         self._audio_factory = audio_factory
@@ -120,6 +127,7 @@ class AppController:
         self._silence_timeout_seconds = silence_timeout_seconds
         self._accessibility_port = accessibility_port
         self._on_warning = on_warning
+        self._feedback_port = feedback_port
 
         self._lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
@@ -238,11 +246,14 @@ class AppController:
             with self._lock:
                 if self._state is SessionState.STOPPED or self._active_session is None:
                     return
+                previous_state = self._state
                 session, worker, version = self._stop_active_locked()
 
             if self._logger is not None:
                 self._logger.info("Stopping dictation session")
             self._finish_stop(session, worker, version)
+            if previous_state is SessionState.LISTENING:
+                self._emit_stopped_feedback(_STOPPED_NOTIFICATION)
 
     def shutdown(self) -> None:
         """Stop any active session, join background threads, and prevent new starts."""
@@ -330,6 +341,7 @@ class AppController:
                 )
             notice = f"Silence timeout reached ({timeout_seconds:g}s). Dictation stopped."
             self._finish_stop(stopped_session, worker, version, notice=notice)
+            self._emit_stopped_feedback(notice)
 
     def _handle_transcript(
         self,
@@ -376,6 +388,7 @@ class AppController:
         if self._logger is not None:
             self._logger.info("Dictation session entered listening state")
         self._notify_state(SessionState.LISTENING, version)
+        self._emit_listening_feedback()
 
     def _run_session(
         self,
@@ -391,6 +404,7 @@ class AppController:
             self._flush_injector()
             should_notify = False
             shutting_down = False
+            previous_state: SessionState | None = None
             version = 0
             current = threading.current_thread()
             with self._lock:
@@ -401,6 +415,7 @@ class AppController:
                     self._active_session = None
                     self._cancel_active_detector_locked()
                     if self._state is not SessionState.STOPPED:
+                        previous_state = self._state
                         self._state = SessionState.STOPPED
                         self._state_version += 1
                         version = self._state_version
@@ -410,8 +425,16 @@ class AppController:
                 if self._logger is not None:
                     self._logger.info("Dictation session stopped")
                 self._notify_state(SessionState.STOPPED, version)
-                if not shutting_down and session_errors:
-                    self._notify_error(session_errors[0])
+                if not shutting_down:
+                    if session_errors:
+                        self._notify_error(session_errors[0])
+                    if previous_state is SessionState.LISTENING:
+                        stop_message = (
+                            f"Dictation stopped: {session_errors[0]}"
+                            if session_errors
+                            else _STOPPED_NOTIFICATION
+                        )
+                        self._emit_stopped_feedback(stop_message)
 
     def _notify_state(self, state: SessionState, version: int) -> None:
         def apply() -> None:
@@ -461,6 +484,42 @@ class AppController:
             callback(message)
 
         self._dispatch_to_main(apply)
+
+    def _emit_listening_feedback(self) -> None:
+        self._emit_feedback(
+            kind="listening",
+            play_chime=lambda port: port.play_start_chime(),
+            message=_LISTENING_NOTIFICATION,
+        )
+
+    def _emit_stopped_feedback(self, message: str) -> None:
+        self._emit_feedback(
+            kind="stop",
+            play_chime=lambda port: port.play_stop_chime(),
+            message=message,
+        )
+
+    def _emit_feedback(
+        self,
+        *,
+        kind: str,
+        play_chime: Callable[[FeedbackPort], None],
+        message: str,
+    ) -> None:
+        self._call_feedback(f"{kind} chime", play_chime)
+        self._call_feedback(
+            f"{kind} notification",
+            lambda port: port.send_notification(_NOTIFICATION_TITLE, message),
+        )
+
+    def _call_feedback(self, action: str, fn: Callable[[FeedbackPort], None]) -> None:
+        if self._feedback_port is None:
+            return
+        try:
+            fn(self._feedback_port)
+        except Exception as exc:
+            if self._logger is not None:
+                self._logger.warning("Feedback %s failed: %s", action, one_line(exc))
 
 
 def _invoke_direct(fn: Callable[[], None]) -> None:
