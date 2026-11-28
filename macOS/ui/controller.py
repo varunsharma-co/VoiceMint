@@ -4,6 +4,7 @@ import logging
 import threading
 from collections.abc import Callable
 from enum import StrEnum
+from typing import Protocol
 
 from stt import (
     AudioSource,
@@ -44,6 +45,25 @@ class SessionState(StrEnum):
     STOPPED = "stopped"
     CONNECTING = "connecting"
     LISTENING = "listening"
+
+
+class RuntimeConfigSnapshot(Protocol):
+    """Minimal immutable settings view consumed by `AppController`."""
+
+    @property
+    def silence_timeout_seconds(self) -> float:
+        """Configured inactivity timeout in seconds."""
+
+
+class ConfigStorePort(Protocol):
+    """Port for reading and reloading validated configuration snapshots."""
+
+    @property
+    def current(self) -> RuntimeConfigSnapshot:
+        """Return the active immutable configuration snapshot."""
+
+    def reload(self) -> bool:
+        """Reload configuration from disk, retaining last valid settings on error."""
 
 
 class _ObservedTranscriptView:
@@ -110,6 +130,8 @@ class AppController:
         accessibility_port: AccessibilityPort | None = None,
         on_warning: Callable[[str], None] | None = None,
         feedback_port: FeedbackPort | None = None,
+        config_store: ConfigStorePort | None = None,
+        on_shutdown: Callable[[], None] | None = None,
     ) -> None:
         self._api_key = api_key
         self._audio_factory = audio_factory
@@ -128,6 +150,8 @@ class AppController:
         self._accessibility_port = accessibility_port
         self._on_warning = on_warning
         self._feedback_port = feedback_port
+        self._config_store = config_store
+        self._on_shutdown = on_shutdown
 
         self._lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
@@ -162,6 +186,9 @@ class AppController:
         with self._lock:
             if self._shutting_down or self._state is not SessionState.STOPPED:
                 return
+
+        if self._config_store is not None:
+            self._config_store.reload()
 
         if self._logger is not None:
             self._logger.info("Starting dictation session")
@@ -201,7 +228,11 @@ class AppController:
             on_transcript=lambda update: self._handle_transcript(session_holder[0], update),
         )
         session_holder.append(session)
-        timeout_seconds = self._silence_timeout_seconds
+        timeout_seconds = (
+            self._config_store.current.silence_timeout_seconds
+            if self._config_store is not None
+            else self._silence_timeout_seconds
+        )
         detector = (
             SilenceDetector(
                 on_timeout=lambda: self._handle_silence_timeout(session, timeout_seconds),
@@ -259,6 +290,7 @@ class AppController:
         """Stop any active session, join background threads, and prevent new starts."""
         with self._lifecycle_lock:
             with self._lock:
+                already_shutting_down = self._shutting_down
                 self._shutting_down = True
                 session = self._active_session
                 self._retire_active_locked()
@@ -278,6 +310,8 @@ class AppController:
                 if thread is not current:
                     thread.join(timeout=self._shutdown_join_timeout_seconds)
             self._flush_injector()
+            if not already_shutting_down and self._on_shutdown is not None:
+                self._on_shutdown()
             if had_active:
                 self._notify_state(SessionState.STOPPED, version)
 

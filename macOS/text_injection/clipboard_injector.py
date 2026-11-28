@@ -33,6 +33,11 @@ class ClipboardInjector:
         self._lock = threading.Lock()
         self._buffer = ""
 
+    def update_settings(self, settings: ClipboardSettings) -> None:
+        """Apply updated clipboard flush thresholds and restore delay thread-safely."""
+        with self._lock:
+            self._settings = settings
+
     def inject(self, text: str) -> bool:
         """Append finalized `text` to the buffer and flush when thresholds are met."""
         cleaned = text.strip()
@@ -97,8 +102,9 @@ class ClipboardInjector:
                 self._restore_quietly(snapshot)
             return False
 
-        if self._settings.clipboard_restore_delay_sec > 0:
-            self._sleep(self._settings.clipboard_restore_delay_sec)
+        restore_delay = self._settings.clipboard_restore_delay_sec
+        if restore_delay > 0:
+            self._sleep(restore_delay)
 
         if snapshot is not None:
             self._restore_quietly(snapshot)

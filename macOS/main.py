@@ -5,7 +5,7 @@ import sys
 from collections.abc import Callable
 from typing import TextIO
 
-from config import CONFIG, AppConfig
+from config import APP_DIR, AppConfig, ConfigStore
 from stt import (
     AudioSettings,
     AudioSource,
@@ -85,9 +85,9 @@ def build_clipboard_settings(cfg: AppConfig) -> ClipboardSettings:
 
 
 def _build_socket(cfg: AppConfig, soniox_settings: SonioxSettings) -> ByteSocket:
-    if cfg.stt_provider == "soniox":
+    if cfg.active_stt_provider == "soniox":
         return SonioxSocket(soniox_settings)
-    raise ValueError(f"Unsupported STT provider: {cfg.stt_provider}")
+    raise ValueError(f"Unsupported STT provider: {cfg.active_stt_provider}")
 
 
 def build_session(cfg: AppConfig, writer: TextIO) -> DictationSession:
@@ -105,7 +105,7 @@ def build_session(cfg: AppConfig, writer: TextIO) -> DictationSession:
 
 
 def build_controller(
-    cfg: AppConfig,
+    cfg: AppConfig | ConfigStore,
     writer: TextIO,
     on_state_change: Callable[[SessionState], None],
     dispatch_to_main: Callable[[Callable[[], None]], None] | None = None,
@@ -114,62 +114,97 @@ def build_controller(
     clipboard_port: ClipboardPort | None = None,
     on_warning: Callable[[str], None] | None = None,
     feedback_port: FeedbackPort | None = None,
+    audio_factory: Callable[[], AudioSource] | None = None,
+    socket_factory: Callable[[], ByteSocket] | None = None,
 ) -> AppController:
     """Wire application settings, live terminal view, and factories into `AppController`."""
-    soniox_settings = build_soniox_settings(cfg)
+    store = cfg if isinstance(cfg, ConfigStore) else None
+    snapshot = cfg.current if isinstance(cfg, ConfigStore) else cfg
+    if snapshot.active_injection_method != "clipboard":
+        raise ValueError(
+            f"Unsupported injection method: {snapshot.active_injection_method}"
+        )
+
+    soniox_settings = build_soniox_settings(snapshot)
     port = clipboard_port if clipboard_port is not None else MacOSClipboardPort()
     injector = ClipboardInjector(
         port=port,
-        settings=build_clipboard_settings(cfg),
+        settings=build_clipboard_settings(snapshot),
         logger=logger.getChild("text_injection") if logger is not None else None,
     )
+    unsubscribe_config: Callable[[], None] | None = None
+    if store is not None:
+        unsubscribe_config = store.subscribe(
+            lambda updated: injector.update_settings(build_clipboard_settings(updated))
+        )
+
     feedback = (
         feedback_port
         if feedback_port is not None
         else MacOSFeedbackPort(
-            start_chime_path=cfg.paths.start_chime_file,
-            stop_chime_path=cfg.paths.stop_chime_file,
-            notification_timeout_seconds=cfg.notification_timeout_seconds,
+            start_chime_path=snapshot.paths.start_chime_file,
+            stop_chime_path=snapshot.paths.stop_chime_file,
+            notification_timeout_seconds=snapshot.notification_timeout_seconds,
             logger=logger.getChild("ui.feedback") if logger is not None else None,
         )
     )
+    resolved_audio_factory = (
+        audio_factory
+        if audio_factory is not None
+        else lambda: _build_audio_source(store.current if store is not None else snapshot)
+    )
+    resolved_socket_factory = (
+        socket_factory
+        if socket_factory is not None
+        else lambda: _build_socket(
+            store.current if store is not None else snapshot,
+            soniox_settings,
+        )
+    )
     return AppController(
-        api_key=cfg.soniox_api_key,
-        audio_factory=lambda: _build_audio_source(cfg),
-        socket_factory=lambda: _build_socket(cfg, soniox_settings),
+        api_key=snapshot.soniox_api_key,
+        audio_factory=resolved_audio_factory,
+        socket_factory=resolved_socket_factory,
         view=TranscriptPrinter(writer),
-        session_settings=build_session_settings(cfg),
+        session_settings=build_session_settings(snapshot),
         soniox_settings=soniox_settings,
         on_state_change=on_state_change,
-        shutdown_join_timeout_seconds=cfg.shutdown_join_timeout_seconds,
+        shutdown_join_timeout_seconds=snapshot.shutdown_join_timeout_seconds,
         dispatch_to_main=dispatch_to_main,
         on_error=on_error,
         logger=logger,
         injector=injector,
-        silence_timeout_seconds=cfg.silence_timeout_seconds,
+        silence_timeout_seconds=(
+            None if store is not None else snapshot.silence_timeout_seconds
+        ),
         accessibility_port=port,
         on_warning=on_warning,
         feedback_port=feedback,
+        config_store=store,
+        on_shutdown=unsubscribe_config,
     )
 
 
 def main() -> int:
     """Entry point for the macOS VoiceMint AppKit application."""
+    store = ConfigStore(APP_DIR)
+    initial_cfg = store.current
     logger = configure_logging(
-        CONFIG.paths.log_file,
-        log_keep_days=CONFIG.log_keep_days,
-        logger_name=CONFIG.app_logger_name,
-        log_format=CONFIG.log_format,
+        initial_cfg.paths.log_file,
+        log_keep_days=initial_cfg.log_keep_days,
+        logger_name=initial_cfg.app_logger_name,
+        log_format=initial_cfg.log_format,
     )
+    store.attach_logger(logger.getChild("config"))
     logger.info("Starting VoiceMint macOS application")
     window = MainWindow(
-        width=CONFIG.window_width,
-        height=CONFIG.window_height,
-        signal_poll_interval_seconds=CONFIG.signal_poll_interval_seconds,
+        width=initial_cfg.window_width,
+        height=initial_cfg.window_height,
+        signal_poll_interval_seconds=initial_cfg.signal_poll_interval_seconds,
         logger=logger.getChild("ui.main_window"),
     )
     controller = build_controller(
-        CONFIG,
+        store,
         sys.stdout,
         on_state_change=window.render_state,
         dispatch_to_main=dispatch_to_appkit_main,
