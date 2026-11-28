@@ -1,0 +1,264 @@
+"""Native macOS AppKit main window and Cocoa event loop runner."""
+
+import signal
+import threading
+from collections.abc import Callable
+from types import FrameType
+
+import AppKit
+import Foundation
+import objc
+from PyObjCTools import AppHelper
+
+from .controller import SessionState
+
+_STATE_APPEARANCE: dict[SessionState, tuple[str, Callable[[], AppKit.NSColor]]] = {
+    SessionState.STOPPED: ("Stopped", AppKit.NSColor.systemRedColor),
+    SessionState.CONNECTING: ("Connecting...", AppKit.NSColor.systemYellowColor),
+    SessionState.LISTENING: ("Listening", AppKit.NSColor.systemGreenColor),
+}
+
+
+def dispatch_to_appkit_main(fn: Callable[[], None]) -> None:
+    """Execute `fn` immediately on the Cocoa main thread, or schedule it there."""
+    if AppKit.NSThread.isMainThread():
+        fn()
+    else:
+        AppHelper.callAfter(fn)
+
+
+class _WindowDelegate(Foundation.NSObject):  # type: ignore[misc]
+    """Objective-C delegate bridging AppKit controls, window close, and SIGINT."""
+
+    def initWithOwner_(self, owner: "MainWindow") -> "_WindowDelegate | None":
+        self = objc.super(_WindowDelegate, self).init()
+        if self is None:
+            return None
+        self._owner = owner
+        return self
+
+    def onStart_(self, _sender: object) -> None:
+        self._owner._on_start()
+
+    def onStop_(self, _sender: object) -> None:
+        self._owner._on_stop()
+
+    def onSignalTick_(self, _timer: object) -> None:
+        self._owner._poll_sigint()
+
+    def windowWillClose_(self, _notification: object) -> None:
+        self._owner._shutdown_and_stop_loop()
+
+    def applicationShouldTerminateAfterLastWindowClosed_(self, _app: object) -> bool:
+        return True
+
+    def applicationShouldTerminate_(self, _app: object) -> int:
+        self._owner._shutdown_and_stop_loop()
+        return int(AppKit.NSTerminateCancel)
+
+
+class MainWindow:
+    """Compact AppKit control window with status indicator, Start, Stop, and Settings."""
+
+    def __init__(self, width: int, height: int, signal_poll_interval_seconds: float) -> None:
+        self._width = width
+        self._height = height
+        self._signal_poll_interval_seconds = signal_poll_interval_seconds
+        self._on_start: Callable[[], None] = _noop
+        self._on_stop: Callable[[], None] = _noop
+        self._on_close: Callable[[], None] = _noop
+
+        self._sigint_event = threading.Event()
+        self._stopped_loop = False
+        self._delegate: _WindowDelegate | None = None
+        self._app: AppKit.NSApplication | None = None
+        self._window: AppKit.NSWindow | None = None
+        self._indicator: AppKit.NSBox | None = None
+        self._status_label: AppKit.NSTextField | None = None
+        self._start_button: AppKit.NSButton | None = None
+        self._stop_button: AppKit.NSButton | None = None
+        self._settings_button: AppKit.NSButton | None = None
+        self._signal_timer: Foundation.NSTimer | None = None
+
+    def bind_handlers(
+        self,
+        on_start: Callable[[], None],
+        on_stop: Callable[[], None],
+        on_close: Callable[[], None],
+    ) -> None:
+        """Attach controller callbacks for Start, Stop, and window/app shutdown."""
+        self._on_start = on_start
+        self._on_stop = on_stop
+        self._on_close = on_close
+
+    def render_state(self, state: SessionState) -> None:
+        """Update the status text, color indicator, and button states on the main thread."""
+        label_text, color_fn = _STATE_APPEARANCE[state]
+        if self._status_label is not None:
+            self._status_label.setStringValue_(label_text)
+        if self._indicator is not None:
+            self._indicator.setFillColor_(color_fn())
+        if self._start_button is not None:
+            self._start_button.setEnabled_(state is SessionState.STOPPED)
+        if self._stop_button is not None:
+            self._stop_button.setEnabled_(state is not SessionState.STOPPED)
+
+    def run(self) -> int:
+        """Initialize Cocoa UI, run the NSApplication event loop, and exit cleanly."""
+        self._stopped_loop = False
+        self._sigint_event.clear()
+
+        app = AppKit.NSApplication.sharedApplication()
+        app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyRegular)
+        self._app = app
+
+        delegate = _WindowDelegate.alloc().initWithOwner_(self)
+        assert delegate is not None
+        self._delegate = delegate
+        app.setDelegate_(delegate)
+        app.setMainMenu_(_build_main_menu())
+
+        window = self._build_window(delegate)
+        self._window = window
+        self.render_state(SessionState.STOPPED)
+
+        previous_sigint = signal.getsignal(signal.SIGINT)
+        signal.signal(signal.SIGINT, self._on_sigint)
+        timer = Foundation.NSTimer.timerWithTimeInterval_target_selector_userInfo_repeats_(
+            self._signal_poll_interval_seconds, delegate, "onSignalTick:", None, True
+        )
+        Foundation.NSRunLoop.currentRunLoop().addTimer_forMode_(
+            timer, Foundation.NSRunLoopCommonModes
+        )
+        self._signal_timer = timer
+
+        window.makeKeyAndOrderFront_(None)
+        app.activateIgnoringOtherApps_(True)
+        try:
+            app.run()
+        finally:
+            self._shutdown_and_stop_loop()
+            signal.signal(signal.SIGINT, previous_sigint)
+        return 0
+
+    def _build_window(self, delegate: _WindowDelegate) -> AppKit.NSWindow:
+        style = (
+            AppKit.NSWindowStyleMaskTitled
+            | AppKit.NSWindowStyleMaskClosable
+            | AppKit.NSWindowStyleMaskMiniaturizable
+        )
+        rect = Foundation.NSMakeRect(0.0, 0.0, float(self._width), float(self._height))
+        window = AppKit.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(
+            rect,
+            style,
+            AppKit.NSBackingStoreBuffered,
+            False,
+        )
+        window.setTitle_("VoiceMint")
+        window.setReleasedWhenClosed_(False)
+        window.setDelegate_(delegate)
+        window.center()
+
+        content = window.contentView()
+        assert content is not None
+
+        indicator = AppKit.NSBox.alloc().initWithFrame_(
+            Foundation.NSMakeRect(76.0, float(self._height - 66), 14.0, 14.0)
+        )
+        indicator.setBoxType_(AppKit.NSBoxCustom)
+        indicator.setBorderWidth_(0.0)
+        indicator.setCornerRadius_(7.0)
+        indicator.setFillColor_(AppKit.NSColor.systemRedColor())
+        content.addSubview_(indicator)
+        self._indicator = indicator
+
+        status_label = AppKit.NSTextField.labelWithString_("Stopped")
+        status_label.setFrame_(
+            Foundation.NSMakeRect(98.0, float(self._height - 70), 140.0, 22.0)
+        )
+        status_label.setFont_(AppKit.NSFont.boldSystemFontOfSize_(15.0))
+        content.addSubview_(status_label)
+        self._status_label = status_label
+
+        button_x = float((self._width - 160) // 2)
+        start_button = _make_button("Start", button_x, 128.0, delegate, "onStart:")
+        stop_button = _make_button("Stop", button_x, 84.0, delegate, "onStop:")
+        settings_button = _make_button("Settings", button_x, 40.0, None, None)
+        settings_button.setEnabled_(False)
+
+        content.addSubview_(start_button)
+        content.addSubview_(stop_button)
+        content.addSubview_(settings_button)
+        self._start_button = start_button
+        self._stop_button = stop_button
+        self._settings_button = settings_button
+        return window
+
+    def _on_sigint(self, _signum: int, _frame: FrameType | None) -> None:
+        self._sigint_event.set()
+
+    def _poll_sigint(self) -> None:
+        if self._sigint_event.is_set():
+            self._shutdown_and_stop_loop()
+
+    def _shutdown_and_stop_loop(self) -> None:
+        if self._stopped_loop:
+            return
+        self._stopped_loop = True
+
+        if self._signal_timer is not None:
+            self._signal_timer.invalidate()
+            self._signal_timer = None
+
+        self._on_close()
+
+        if self._window is not None:
+            self._window.orderOut_(None)
+
+        if self._app is not None:
+            self._app.stop_(None)
+            # Cocoa checks stop_() only after processing an event; post a wakeup event.
+            wakeup = AppKit.NSEvent.otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2_(
+                AppKit.NSEventTypeApplicationDefined,
+                Foundation.NSZeroPoint,
+                0,
+                0.0,
+                0,
+                None,
+                0,
+                0,
+                0,
+            )
+            if wakeup is not None:
+                self._app.postEvent_atStart_(wakeup, True)
+
+
+def _make_button(
+    title: str,
+    x: float,
+    y: float,
+    target: object,
+    action: str | None,
+) -> AppKit.NSButton:
+    button = AppKit.NSButton.buttonWithTitle_target_action_(title, target, action)
+    button.setBezelStyle_(AppKit.NSBezelStyleRounded)
+    button.setFrame_(Foundation.NSMakeRect(x, y, 160.0, 32.0))
+    return button
+
+
+def _build_main_menu() -> AppKit.NSMenu:
+    menubar = AppKit.NSMenu.alloc().init()
+    app_menu_item = AppKit.NSMenuItem.alloc().init()
+    menubar.addItem_(app_menu_item)
+
+    app_menu = AppKit.NSMenu.alloc().init()
+    quit_item = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(
+        "Quit VoiceMint", "terminate:", "q"
+    )
+    app_menu.addItem_(quit_item)
+    app_menu_item.setSubmenu_(app_menu)
+    return menubar
+
+
+def _noop() -> None:
+    return

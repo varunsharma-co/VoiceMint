@@ -1,6 +1,7 @@
-"""Run a live transcript from the default microphone."""
+"""Launch the macOS VoiceMint AppKit window and live terminal dictation."""
 
 import sys
+from collections.abc import Callable
 from typing import TextIO
 
 from config import CONFIG, AppConfig
@@ -15,7 +16,13 @@ from stt import (
     SonioxSocket,
     TokenAssembler,
 )
-from ui import TranscriptPrinter
+from ui import (
+    AppController,
+    MainWindow,
+    SessionState,
+    TranscriptPrinter,
+    dispatch_to_appkit_main,
+)
 
 
 def _build_audio_source(cfg: AppConfig) -> AudioSource:
@@ -30,7 +37,8 @@ def _build_audio_source(cfg: AppConfig) -> AudioSource:
     raise ValueError(f"Unsupported audio provider: {cfg.audio_provider}")
 
 
-def _build_soniox_settings(cfg: AppConfig) -> SonioxSettings:
+def build_soniox_settings(cfg: AppConfig) -> SonioxSettings:
+    """Construct immutable Soniox settings from `cfg`."""
     return SonioxSettings(
         websocket_url=cfg.soniox_websocket_url,
         model=cfg.soniox_model,
@@ -48,6 +56,15 @@ def _build_soniox_settings(cfg: AppConfig) -> SonioxSettings:
     )
 
 
+def build_session_settings(cfg: AppConfig) -> SessionSettings:
+    """Construct immutable session timeout settings from `cfg`."""
+    return SessionSettings(
+        receive_timeout_seconds=cfg.receive_timeout_seconds,
+        send_poll_timeout_seconds=cfg.send_poll_timeout_seconds,
+        sender_join_timeout_seconds=cfg.sender_join_timeout_seconds,
+    )
+
+
 def _build_socket(cfg: AppConfig, soniox_settings: SonioxSettings) -> ByteSocket:
     if cfg.stt_provider == "soniox":
         return SonioxSocket(soniox_settings)
@@ -56,26 +73,58 @@ def _build_socket(cfg: AppConfig, soniox_settings: SonioxSettings) -> ByteSocket
 
 def build_session(cfg: AppConfig, writer: TextIO) -> DictationSession:
     """Wire application settings and concrete ports into a `DictationSession`."""
-    soniox_settings = _build_soniox_settings(cfg)
+    soniox_settings = build_soniox_settings(cfg)
     return DictationSession(
         api_key=cfg.soniox_api_key,
         audio=_build_audio_source(cfg),
         socket=_build_socket(cfg, soniox_settings),
         view=TranscriptPrinter(writer),
-        session_settings=SessionSettings(
-            receive_timeout_seconds=cfg.receive_timeout_seconds,
-            send_poll_timeout_seconds=cfg.send_poll_timeout_seconds,
-            sender_join_timeout_seconds=cfg.sender_join_timeout_seconds,
-        ),
+        session_settings=build_session_settings(cfg),
         soniox_settings=soniox_settings,
         assembler=TokenAssembler(),
     )
 
 
+def build_controller(
+    cfg: AppConfig,
+    writer: TextIO,
+    on_state_change: Callable[[SessionState], None],
+    dispatch_to_main: Callable[[Callable[[], None]], None] | None = None,
+) -> AppController:
+    """Wire application settings, live terminal view, and factories into `AppController`."""
+    soniox_settings = build_soniox_settings(cfg)
+    return AppController(
+        api_key=cfg.soniox_api_key,
+        audio_factory=lambda: _build_audio_source(cfg),
+        socket_factory=lambda: _build_socket(cfg, soniox_settings),
+        view=TranscriptPrinter(writer),
+        session_settings=build_session_settings(cfg),
+        soniox_settings=soniox_settings,
+        on_state_change=on_state_change,
+        shutdown_join_timeout_seconds=cfg.shutdown_join_timeout_seconds,
+        dispatch_to_main=dispatch_to_main,
+    )
+
+
 def main() -> int:
-    """Entry point for the macOS live dictation CLI."""
-    session = build_session(CONFIG, sys.stdout)
-    return session.run()
+    """Entry point for the macOS VoiceMint AppKit application."""
+    window = MainWindow(
+        width=CONFIG.window_width,
+        height=CONFIG.window_height,
+        signal_poll_interval_seconds=CONFIG.signal_poll_interval_seconds,
+    )
+    controller = build_controller(
+        CONFIG,
+        sys.stdout,
+        on_state_change=window.render_state,
+        dispatch_to_main=dispatch_to_appkit_main,
+    )
+    window.bind_handlers(
+        on_start=controller.start,
+        on_stop=controller.stop,
+        on_close=controller.shutdown,
+    )
+    return window.run()
 
 
 if __name__ == "__main__":

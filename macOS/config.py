@@ -31,6 +31,11 @@ PING_TIMEOUT_SECONDS: int = 30
 RECEIVE_TIMEOUT_SECONDS: float = 1.0
 SEND_POLL_TIMEOUT_SECONDS: float = 0.1
 SENDER_JOIN_TIMEOUT_SECONDS: float = 1.5
+SHUTDOWN_JOIN_TIMEOUT_SECONDS: float = 2.0
+SIGNAL_POLL_INTERVAL_SECONDS: float = 0.15
+
+WINDOW_WIDTH: int = 280
+WINDOW_HEIGHT: int = 260
 
 
 @dataclass(frozen=True)
@@ -57,6 +62,10 @@ class AppConfig:
     receive_timeout_seconds: float
     send_poll_timeout_seconds: float
     sender_join_timeout_seconds: float
+    shutdown_join_timeout_seconds: float
+    signal_poll_interval_seconds: float
+    window_width: int
+    window_height: int
 
 
 def load_app_config(app_dir: Path = APP_DIR) -> AppConfig:
@@ -83,6 +92,10 @@ def load_app_config(app_dir: Path = APP_DIR) -> AppConfig:
         receive_timeout_seconds=RECEIVE_TIMEOUT_SECONDS,
         send_poll_timeout_seconds=SEND_POLL_TIMEOUT_SECONDS,
         sender_join_timeout_seconds=SENDER_JOIN_TIMEOUT_SECONDS,
+        shutdown_join_timeout_seconds=SHUTDOWN_JOIN_TIMEOUT_SECONDS,
+        signal_poll_interval_seconds=SIGNAL_POLL_INTERVAL_SECONDS,
+        window_width=WINDOW_WIDTH,
+        window_height=WINDOW_HEIGHT,
     )
 
 

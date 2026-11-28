@@ -31,6 +31,7 @@ class DictationSession:
         assembler: TranscriptAssembler,
         on_connected: Callable[[], None] | None = None,
         on_transcript: Callable[[TranscriptUpdate], None] | None = None,
+        preopened_device: str | None = None,
     ) -> None:
         self._api_key = api_key
         self._audio = audio
@@ -41,6 +42,7 @@ class DictationSession:
         self._assembler = assembler
         self._on_connected = on_connected
         self._on_transcript = on_transcript
+        self._preopened_device = preopened_device
         self._stop = threading.Event()
         self._lifecycle_lock = threading.Lock()
         self._sender: threading.Thread | None = None
@@ -118,11 +120,45 @@ class DictationSession:
             self.stop()
         return 0
 
+    def prepare_microphone(self) -> str | None:
+        """Validate configuration and open the microphone on the caller's thread.
+
+        Returns the opened device name on success, or None after reporting the
+        setup error and closing the audio port.
+        """
+        if not self._validate_api_key():
+            return None
+        device_name = self._open_audio()
+        if device_name is None:
+            close_quietly(self._audio)
+            return None
+        self._preopened_device = device_name
+        return device_name
+
+    def _validate_api_key(self) -> bool:
+        if self._api_key.strip() == "":
+            self._view.error("SONIOX_API_KEY is missing.")
+            return False
+        return True
+
+    def _open_audio(self) -> str | None:
+        try:
+            return self._audio.open()
+        except MicrophoneOpenError as exc:
+            if not self._stop.is_set():
+                self._view.error(
+                    f"Could not open {exc.device_name}: {one_line(exc.portaudio_error)}"
+                )
+            return None
+        except Exception as exc:
+            if not self._stop.is_set():
+                self._view.error(f"Could not open microphone: {one_line(exc)}")
+            return None
+
     def _connect_and_open(self) -> str | int:
         if self._stop.is_set():
             return 0
-        if self._api_key.strip() == "":
-            self._view.error("SONIOX_API_KEY is missing.")
+        if not self._validate_api_key():
             return 1
 
         try:
@@ -138,15 +174,12 @@ class DictationSession:
         if self._stop.is_set():
             return 0
 
-        try:
-            device_name = self._audio.open()
-        except MicrophoneOpenError as exc:
-            if self._stop.is_set():
-                return 0
-            self._view.error(
-                f"Could not open {exc.device_name}: {one_line(exc.portaudio_error)}"
-            )
-            return 1
+        if self._preopened_device is not None:
+            device_name: str | None = self._preopened_device
+        else:
+            device_name = self._open_audio()
+            if device_name is None:
+                return 0 if self._stop.is_set() else 1
         return 0 if self._stop.is_set() else device_name
 
     def _on_message(self, raw: str) -> int | None:
