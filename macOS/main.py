@@ -204,6 +204,7 @@ def build_controller(
         config_store=store,
         on_shutdown=unsubscribe_config,
         history_store=resolved_history_store,
+        clipboard_port=port,
     )
 
 
@@ -242,6 +243,8 @@ def main() -> int:
         on_open_settings=controller.open_settings,
         on_save_settings=controller.save_settings,
         on_cancel_settings=controller.cancel_settings,
+        on_open_history=controller.get_recent_history,
+        on_copy_history=controller.copy_history_entry,
     )
     try:
         return window.run()

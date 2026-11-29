@@ -1,13 +1,16 @@
 """Native macOS AppKit Settings window with Application, History, and Clipboard Injection tabs."""
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 import AppKit
 import Foundation
 import objc
 
+from history import HistoryEntry
+
 from ._widgets import make_rounded_button
+from .history_window import HistoryViewerWindow
 from .settings import (
     SETTINGS_FIELDS,
     SettingsFormInput,
@@ -41,6 +44,9 @@ class _SettingsWindowDelegate(Foundation.NSObject):  # type: ignore[misc]
     def onCancel_(self, _sender: object) -> None:
         self._owner._handle_cancel()
 
+    def onViewHistory_(self, _sender: object) -> None:
+        self._owner._handle_view_history()
+
     def windowWillClose_(self, _notification: object) -> None:
         self._owner._handle_window_will_close()
 
@@ -53,20 +59,28 @@ class SettingsWindow:
         *,
         on_save: Callable[[SettingsFormInput], SettingsSaveResult],
         on_cancel: Callable[[], None] | None = None,
+        on_open_history: Callable[[], Sequence[HistoryEntry]] | None = None,
+        on_copy_history: Callable[[str], bool] | None = None,
         logger: logging.Logger | None = None,
     ) -> None:
         self._on_save = on_save
         self._on_cancel = on_cancel
+        self._on_open_history = on_open_history
+        self._on_copy_history = on_copy_history
         self._logger = logger
 
         self._delegate: _SettingsWindowDelegate | None = None
+        self._app: AppKit.NSApplication | None = None
+        self._floating = False
         self._window: AppKit.NSWindow | None = None
+        self._history_window: HistoryViewerWindow | None = None
         self._tab_view: AppKit.NSTabView | None = None
         self._stt_provider_field: AppKit.NSTextField | None = None
         self._injection_method_field: AppKit.NSTextField | None = None
         self._silence_timeout_field: AppKit.NSTextField | None = None
         self._max_history_messages_field: AppKit.NSTextField | None = None
         self._history_save_interval_field: AppKit.NSTextField | None = None
+        self._view_history_button: AppKit.NSButton | None = None
         self._ideal_flush_field: AppKit.NSTextField | None = None
         self._failsafe_multiplier_field: AppKit.NSTextField | None = None
         self._clipboard_restore_delay_field: AppKit.NSTextField | None = None
@@ -100,6 +114,8 @@ class SettingsWindow:
         if self._tab_view is not None:
             self._tab_view.selectTabViewItemAtIndex_(0)
 
+        self._app = app
+        self._floating = floating
         level = (
             AppKit.NSFloatingWindowLevel if floating else AppKit.NSNormalWindowLevel
         )
@@ -118,7 +134,9 @@ class SettingsWindow:
             app.activateIgnoringOtherApps_(True)
 
     def close(self) -> None:
-        """Close the Settings window programmatically without triggering cancel callbacks."""
+        """Close the Settings window and any History Viewer without triggering cancel callbacks."""
+        if self._history_window is not None:
+            self._history_window.close()
         self._hide_window(notify_cancel=False)
 
     def _build_window(self) -> None:
@@ -173,6 +191,19 @@ class SettingsWindow:
             ),
         )
         self._max_history_messages_field, self._history_save_interval_field = history_fields
+        history_button_width = 190.0
+        view_history_button = make_rounded_button(
+            "View Last 3 Messages",
+            max(12.0, float(content_size.width) - history_button_width - 14.0),
+            18.0,
+            history_button_width,
+            32.0,
+            delegate,
+            "onViewHistory:",
+        )
+        view_history_button.setEnabled_(self._on_open_history is not None)
+        history_tab.addSubview_(view_history_button)
+        self._view_history_button = view_history_button
         history_item = AppKit.NSTabViewItem.alloc().initWithIdentifier_("history")
         history_item.setLabel_("History")
         history_item.setView_(history_tab)
@@ -289,6 +320,25 @@ class SettingsWindow:
 
     def _handle_cancel(self) -> None:
         self._hide_window(notify_cancel=True)
+
+    def _handle_view_history(self) -> None:
+        if self._on_open_history is None:
+            return
+        entries = self._on_open_history()
+        if self._history_window is None:
+            self._history_window = HistoryViewerWindow(
+                on_copy=self._on_copy_history,
+                logger=(
+                    self._logger.getChild("history")
+                    if self._logger is not None
+                    else None
+                ),
+            )
+        self._history_window.open_with(
+            entries,
+            app=self._app,
+            floating=self._floating,
+        )
 
     def _handle_window_will_close(self) -> None:
         if self._suppress_close_callback:

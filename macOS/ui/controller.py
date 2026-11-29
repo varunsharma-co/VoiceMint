@@ -5,7 +5,8 @@ import threading
 from collections.abc import Callable
 from enum import StrEnum
 
-from history import HistoryStorePort
+from config import HISTORY_VIEWER_LIMIT
+from history import HistoryEntry, HistoryStorePort
 from stt import (
     AudioSource,
     ByteSocket,
@@ -18,7 +19,7 @@ from stt import (
     TranscriptUpdate,
     TranscriptView,
 )
-from text_injection import AccessibilityPort, TextInjector
+from text_injection import AccessibilityPort, ClipboardPort, TextInjector
 from utils import close_quietly, one_line
 
 from .feedback import FeedbackPort
@@ -122,6 +123,7 @@ class AppController:
         config_store: ConfigStorePort | None = None,
         on_shutdown: Callable[[], None] | None = None,
         history_store: HistoryStorePort | None = None,
+        clipboard_port: ClipboardPort | None = None,
     ) -> None:
         self._api_key = api_key
         self._audio_factory = audio_factory
@@ -143,6 +145,7 @@ class AppController:
         self._config_store = config_store
         self._on_shutdown = on_shutdown
         self._history_store = history_store
+        self._clipboard_port = clipboard_port
 
         self._lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
@@ -184,6 +187,26 @@ class AppController:
         """Discard unapplied Settings edits without modifying `ConfigStore`."""
         if self._logger is not None:
             self._logger.debug("Cancelled settings edits without saving")
+
+    def get_recent_history(self, limit: int = HISTORY_VIEWER_LIMIT) -> list[HistoryEntry]:
+        """Return up to `limit` newest history entries across persisted disk and memory."""
+        if self._history_store is None:
+            return []
+        return self._history_store.get_recent_history(limit=limit)
+
+    def copy_history_entry(self, text: str) -> bool:
+        """Write `text` directly to the configured clipboard port without pasting."""
+        if self._clipboard_port is None:
+            return False
+        try:
+            self._clipboard_port.write_text(text)
+        except Exception as exc:
+            if self._logger is not None:
+                self._logger.error(
+                    "Failed to copy history entry to pasteboard: %s", one_line(exc)
+                )
+            return False
+        return True
 
     def start(self) -> None:
         """Open the microphone on this thread and start Soniox dictation in the background."""

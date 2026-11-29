@@ -3,13 +3,15 @@
 import logging
 import signal
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from types import FrameType
 
 import AppKit
 import Foundation
 import objc
 from PyObjCTools import AppHelper
+
+from history import HistoryEntry
 
 from ._widgets import make_rounded_button
 from .controller import SessionState
@@ -89,6 +91,8 @@ class MainWindow:
         self._on_open_settings: Callable[[], SettingsValues] | None = None
         self._on_save_settings: Callable[[SettingsFormInput], SettingsSaveResult] | None = None
         self._on_cancel_settings: Callable[[], None] | None = None
+        self._on_open_history: Callable[[], Sequence[HistoryEntry]] | None = None
+        self._on_copy_history: Callable[[str], bool] | None = None
 
         self._sigint_event = threading.Event()
         self._stopped_loop = False
@@ -115,8 +119,10 @@ class MainWindow:
         on_open_settings: Callable[[], SettingsValues] | None = None,
         on_save_settings: Callable[[SettingsFormInput], SettingsSaveResult] | None = None,
         on_cancel_settings: Callable[[], None] | None = None,
+        on_open_history: Callable[[], Sequence[HistoryEntry]] | None = None,
+        on_copy_history: Callable[[str], bool] | None = None,
     ) -> None:
-        """Attach controller callbacks for Start, Stop, Settings, readiness, and shutdown."""
+        """Attach controller callbacks for Start, Stop, Settings, History, and shutdown."""
         self._on_start = on_start
         self._on_stop = on_stop
         self._on_close = on_close
@@ -124,6 +130,8 @@ class MainWindow:
         self._on_open_settings = on_open_settings
         self._on_save_settings = on_save_settings
         self._on_cancel_settings = on_cancel_settings
+        self._on_open_history = on_open_history
+        self._on_copy_history = on_copy_history
         if self._settings_button is not None:
             self._settings_button.setEnabled_(
                 on_open_settings is not None and on_save_settings is not None
@@ -314,6 +322,8 @@ class MainWindow:
             self._settings_window = SettingsWindow(
                 on_save=self._on_save_settings,
                 on_cancel=self._on_cancel_settings,
+                on_open_history=self._on_open_history,
+                on_copy_history=self._on_copy_history,
                 logger=(
                     self._logger.getChild("settings")
                     if self._logger is not None
