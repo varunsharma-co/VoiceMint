@@ -1,4 +1,4 @@
-"""Native macOS AppKit Settings window with Application and Clipboard Injection tabs."""
+"""Native macOS AppKit Settings window with Application, History, and Clipboard Injection tabs."""
 
 import logging
 from collections.abc import Callable
@@ -65,6 +65,8 @@ class SettingsWindow:
         self._stt_provider_field: AppKit.NSTextField | None = None
         self._injection_method_field: AppKit.NSTextField | None = None
         self._silence_timeout_field: AppKit.NSTextField | None = None
+        self._max_history_messages_field: AppKit.NSTextField | None = None
+        self._history_save_interval_field: AppKit.NSTextField | None = None
         self._ideal_flush_field: AppKit.NSTextField | None = None
         self._failsafe_multiplier_field: AppKit.NSTextField | None = None
         self._clipboard_restore_delay_field: AppKit.NSTextField | None = None
@@ -162,6 +164,20 @@ class SettingsWindow:
         app_item.setView_(app_tab)
         tab_view.addTabViewItem_(app_item)
 
+        history_tab, history_fields = _build_form_tab(
+            content_size.width,
+            content_size.height,
+            rows=(
+                (_FIELD_LABELS["max_history_messages"], True),
+                (_FIELD_LABELS["history_save_interval_minutes"], True),
+            ),
+        )
+        self._max_history_messages_field, self._history_save_interval_field = history_fields
+        history_item = AppKit.NSTabViewItem.alloc().initWithIdentifier_("history")
+        history_item.setLabel_("History")
+        history_item.setView_(history_tab)
+        tab_view.addTabViewItem_(history_item)
+
         clipboard_tab, clipboard_fields = _build_form_tab(
             content_size.width,
             content_size.height,
@@ -230,6 +246,14 @@ class SettingsWindow:
             self._silence_timeout_field.setStringValue_(
                 _format_number(values.silence_timeout_seconds)
             )
+        if self._max_history_messages_field is not None:
+            self._max_history_messages_field.setStringValue_(
+                str(values.max_history_messages)
+            )
+        if self._history_save_interval_field is not None:
+            self._history_save_interval_field.setStringValue_(
+                _format_number(values.history_save_interval_minutes)
+            )
         if self._ideal_flush_field is not None:
             self._ideal_flush_field.setStringValue_(str(values.ideal_flush_word_count))
         if self._failsafe_multiplier_field is not None:
@@ -243,25 +267,15 @@ class SettingsWindow:
 
     def _read_form_input(self) -> SettingsFormInput:
         return SettingsFormInput(
-            silence_timeout_seconds=(
-                str(self._silence_timeout_field.stringValue())
-                if self._silence_timeout_field is not None
-                else ""
+            silence_timeout_seconds=_read_field_value(self._silence_timeout_field),
+            max_history_messages=_read_field_value(self._max_history_messages_field),
+            history_save_interval_minutes=_read_field_value(
+                self._history_save_interval_field
             ),
-            ideal_flush_word_count=(
-                str(self._ideal_flush_field.stringValue())
-                if self._ideal_flush_field is not None
-                else ""
-            ),
-            failsafe_flush_multiplier=(
-                str(self._failsafe_multiplier_field.stringValue())
-                if self._failsafe_multiplier_field is not None
-                else ""
-            ),
-            clipboard_restore_delay_sec=(
-                str(self._clipboard_restore_delay_field.stringValue())
-                if self._clipboard_restore_delay_field is not None
-                else ""
+            ideal_flush_word_count=_read_field_value(self._ideal_flush_field),
+            failsafe_flush_multiplier=_read_field_value(self._failsafe_multiplier_field),
+            clipboard_restore_delay_sec=_read_field_value(
+                self._clipboard_restore_delay_field
             ),
         )
 
@@ -317,6 +331,10 @@ class SettingsWindow:
         index = self._tab_view.indexOfTabViewItemWithIdentifier_(error_tabs[0])
         if index != Foundation.NSNotFound:
             self._tab_view.selectTabViewItemAtIndex_(index)
+
+
+def _read_field_value(field: AppKit.NSTextField | None) -> str:
+    return str(field.stringValue()) if field is not None else ""
 
 
 def _build_form_tab(

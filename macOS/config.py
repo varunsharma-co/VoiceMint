@@ -3,7 +3,6 @@
 import json
 import logging
 import os
-import tempfile
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -13,7 +12,7 @@ from typing import Any, Literal
 from dotenv import load_dotenv
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError, field_validator
 
-from utils import AppPaths, one_line, resolve_app_paths
+from utils import AppPaths, one_line, resolve_app_paths, write_text_atomically
 
 APP_DIR: Path = Path(__file__).resolve().parent
 
@@ -207,26 +206,8 @@ def _build_app_config(
 
 
 def _write_config_atomically(config_file: Path, persisted: PersistedConfig) -> None:
-    config_file.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(persisted.model_dump(mode="json"), indent=2) + "\n"
-    fd, tmp_name = tempfile.mkstemp(
-        dir=config_file.parent,
-        prefix=f".{config_file.name}.",
-        suffix=".tmp",
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, config_file)
-    except BaseException:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    write_text_atomically(config_file, payload)
 
 
 def _load_env_for_dir(app_dir: Path) -> None:

@@ -27,6 +27,14 @@ class RuntimeConfigSnapshot(Protocol):
         """Configured inactivity timeout in seconds."""
 
     @property
+    def max_history_messages(self) -> int:
+        """Configured maximum number of retained session history entries."""
+
+    @property
+    def history_save_interval_minutes(self) -> float:
+        """Configured periodic background history flush interval in minutes."""
+
+    @property
     def ideal_flush_word_count(self) -> int:
         """Configured ideal word threshold before clipboard flush."""
 
@@ -60,6 +68,8 @@ class SettingsValues:
     stt_provider: str
     injection_method: str
     silence_timeout_seconds: float
+    max_history_messages: int
+    history_save_interval_minutes: float
     ideal_flush_word_count: int
     failsafe_flush_multiplier: float
     clipboard_restore_delay_sec: float
@@ -70,6 +80,8 @@ class SettingsFormInput:
     """Raw string values captured from editable Settings window fields."""
 
     silence_timeout_seconds: str
+    max_history_messages: str
+    history_save_interval_minutes: str
     ideal_flush_word_count: str
     failsafe_flush_multiplier: str
     clipboard_restore_delay_sec: str
@@ -125,6 +137,18 @@ SETTINGS_FIELDS: tuple[SettingsFieldSpec, ...] = (
         parser=lambda raw: _parse_finite_float(raw, "Silence Timeout (sec)"),
     ),
     SettingsFieldSpec(
+        key="max_history_messages",
+        label="Max History Messages",
+        tab_id="history",
+        parser=lambda raw: _parse_strict_int(raw, "Max History Messages"),
+    ),
+    SettingsFieldSpec(
+        key="history_save_interval_minutes",
+        label="History Save Interval (min)",
+        tab_id="history",
+        parser=lambda raw: _parse_finite_float(raw, "History Save Interval (min)"),
+    ),
+    SettingsFieldSpec(
         key="ideal_flush_word_count",
         label="Ideal Flush Word Count",
         tab_id="clipboard_injection",
@@ -163,6 +187,8 @@ def snapshot_to_settings_values(snapshot: RuntimeConfigSnapshot) -> SettingsValu
             snapshot.active_injection_method.title(),
         ),
         silence_timeout_seconds=snapshot.silence_timeout_seconds,
+        max_history_messages=snapshot.max_history_messages,
+        history_save_interval_minutes=snapshot.history_save_interval_minutes,
         ideal_flush_word_count=snapshot.ideal_flush_word_count,
         failsafe_flush_multiplier=snapshot.failsafe_flush_multiplier,
         clipboard_restore_delay_sec=snapshot.clipboard_restore_delay_sec,
@@ -205,9 +231,11 @@ def save_settings_form(
 
     if logger is not None:
         logger.info(
-            "Saved settings (silence_timeout=%gs, ideal_flush_words=%d, "
-            "failsafe_multiplier=%g, restore_delay=%gs)",
+            "Saved settings (silence_timeout=%gs, max_history=%d, history_interval=%gm, "
+            "ideal_flush_words=%d, failsafe_multiplier=%g, restore_delay=%gs)",
             updated.silence_timeout_seconds,
+            updated.max_history_messages,
+            updated.history_save_interval_minutes,
             updated.ideal_flush_word_count,
             updated.failsafe_flush_multiplier,
             updated.clipboard_restore_delay_sec,

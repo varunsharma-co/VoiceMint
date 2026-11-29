@@ -6,6 +6,7 @@ from collections.abc import Callable
 from typing import TextIO
 
 from config import APP_DIR, AppConfig, ConfigStore
+from history import HistorySettings, HistoryStore, HistoryStorePort
 from stt import (
     AudioSettings,
     AudioSource,
@@ -84,6 +85,14 @@ def build_clipboard_settings(cfg: AppConfig) -> ClipboardSettings:
     )
 
 
+def build_history_settings(cfg: AppConfig) -> HistorySettings:
+    """Construct immutable session history settings from `cfg`."""
+    return HistorySettings(
+        max_history_messages=cfg.max_history_messages,
+        history_save_interval_minutes=cfg.history_save_interval_minutes,
+    )
+
+
 def _build_socket(cfg: AppConfig, soniox_settings: SonioxSettings) -> ByteSocket:
     if cfg.active_stt_provider == "soniox":
         return SonioxSocket(soniox_settings)
@@ -116,6 +125,7 @@ def build_controller(
     feedback_port: FeedbackPort | None = None,
     audio_factory: Callable[[], AudioSource] | None = None,
     socket_factory: Callable[[], ByteSocket] | None = None,
+    history_store: HistoryStorePort | None = None,
 ) -> AppController:
     """Wire application settings, live terminal view, and factories into `AppController`."""
     store = cfg if isinstance(cfg, ConfigStore) else None
@@ -132,11 +142,22 @@ def build_controller(
         settings=build_clipboard_settings(snapshot),
         logger=logger.getChild("text_injection") if logger is not None else None,
     )
+    resolved_history_store: HistoryStorePort = (
+        history_store
+        if history_store is not None
+        else HistoryStore(
+            history_file=snapshot.paths.history_file,
+            settings=build_history_settings(snapshot),
+            logger=logger.getChild("history") if logger is not None else None,
+        )
+    )
     unsubscribe_config: Callable[[], None] | None = None
     if store is not None:
-        unsubscribe_config = store.subscribe(
-            lambda updated: injector.update_settings(build_clipboard_settings(updated))
-        )
+        def _on_config_update(updated: AppConfig) -> None:
+            injector.update_settings(build_clipboard_settings(updated))
+            resolved_history_store.update_settings(build_history_settings(updated))
+
+        unsubscribe_config = store.subscribe(_on_config_update)
 
     feedback = (
         feedback_port
@@ -182,6 +203,7 @@ def build_controller(
         feedback_port=feedback,
         config_store=store,
         on_shutdown=unsubscribe_config,
+        history_store=resolved_history_store,
     )
 
 

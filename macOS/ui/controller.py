@@ -5,6 +5,7 @@ import threading
 from collections.abc import Callable
 from enum import StrEnum
 
+from history import HistoryStorePort
 from stt import (
     AudioSource,
     ByteSocket,
@@ -120,6 +121,7 @@ class AppController:
         feedback_port: FeedbackPort | None = None,
         config_store: ConfigStorePort | None = None,
         on_shutdown: Callable[[], None] | None = None,
+        history_store: HistoryStorePort | None = None,
     ) -> None:
         self._api_key = api_key
         self._audio_factory = audio_factory
@@ -140,6 +142,7 @@ class AppController:
         self._feedback_port = feedback_port
         self._config_store = config_store
         self._on_shutdown = on_shutdown
+        self._history_store = history_store
 
         self._lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
@@ -149,6 +152,7 @@ class AppController:
         self._active_thread: threading.Thread | None = None
         self._active_detector: SilenceDetector | None = None
         self._retiring_threads: set[threading.Thread] = set()
+        self._session_chunks: dict[DictationSession, list[str]] = {}
         self._shutting_down = False
         self._session_accessibility_warned = False
 
@@ -261,6 +265,7 @@ class AppController:
             version = self._state_version
             self._active_session = session
             self._active_detector = detector
+            self._session_chunks[session] = []
             worker = threading.Thread(
                 target=self._run_session,
                 args=(session, observed_view, session_errors),
@@ -314,8 +319,12 @@ class AppController:
                 if thread is not current:
                     thread.join(timeout=self._shutdown_join_timeout_seconds)
             self._flush_injector()
-            if not already_shutting_down and self._on_shutdown is not None:
-                self._on_shutdown()
+            self._flush_remaining_session_history()
+            if not already_shutting_down:
+                if self._history_store is not None:
+                    self._history_store.close()
+                if self._on_shutdown is not None:
+                    self._on_shutdown()
             if had_active:
                 self._notify_state(SessionState.STOPPED, version)
 
@@ -353,6 +362,7 @@ class AppController:
         if worker is not None and worker is not current:
             worker.join(timeout=self._shutdown_join_timeout_seconds)
         self._flush_injector()
+        self._record_session_history(session)
         if notice is not None:
             self._view.notice(notice)
         self._notify_state(SessionState.STOPPED, version)
@@ -391,7 +401,32 @@ class AppController:
         if detector is not None:
             detector.reset()
         if update.is_final:
+            cleaned = update.text.strip()
+            if cleaned:
+                with self._lock:
+                    chunks = self._session_chunks.get(session)
+                    if chunks is not None:
+                        chunks.append(cleaned)
             self._run_injector("injection", lambda inj: inj.inject(update.text))
+
+    def _record_session_history(self, session: DictationSession) -> None:
+        with self._lock:
+            chunks = self._session_chunks.pop(session, None)
+        self._submit_history_chunks(chunks)
+
+    def _flush_remaining_session_history(self) -> None:
+        with self._lock:
+            pending_lists = list(self._session_chunks.values())
+            self._session_chunks.clear()
+        for chunks in pending_lists:
+            self._submit_history_chunks(chunks)
+
+    def _submit_history_chunks(self, chunks: list[str] | None) -> None:
+        if self._history_store is None or not chunks:
+            return
+        combined = " ".join(chunk for chunk in chunks if chunk)
+        if combined:
+            self._history_store.record_session(combined)
 
     def _flush_injector(self) -> None:
         self._run_injector("flush", lambda inj: inj.flush())
@@ -440,6 +475,7 @@ class AppController:
             observed_view.error(f"Unexpected dictation error: {one_line(exc)}")
         finally:
             self._flush_injector()
+            self._record_session_history(session)
             should_notify = False
             shutting_down = False
             previous_state: SessionState | None = None
